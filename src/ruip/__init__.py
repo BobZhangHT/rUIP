@@ -1,3 +1,7 @@
-"""Public Python implementation for robust unit-information-prior analyses."""
+"""Public entry points for fixed-specification robust historical borrowing."""
 
-__version__ = "0.1.0"
+from .model import RUIP, DesignInformation, Posterior
+from .numerics import NumericalError
+
+__all__ = ["DesignInformation", "NumericalError", "Posterior", "RUIP"]
+__version__ = "0.3.0"
