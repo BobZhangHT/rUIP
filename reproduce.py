@@ -59,6 +59,10 @@ _Z975 = 1.959963984540054
 _DEFAULT_PI0 = 0.5
 _DEFAULT_NU = 3.0
 _DEFAULT_KAPPA = 5.0
+_DEFAULT_BORROWING = ("rMAP", "CP_cal", "MEM", "HS_PB", "UIP", "PP")
+_DEFAULT_BENCHMARKS = ("NIP", "rUIP", *_DEFAULT_BORROWING)
+_B6_ADDITIONS = ("CP_active", "MEM", "HS_PB")
+_B8_RANDOM_ADDITIONS = ("CP_cal", "MEM", "HS_PB", "PP")
 _RCT_DESIGNS = (
     ("Small control (n_C=10, n_A=20)", 10, 20, 0.90),
     ("Moderate control (n_C=20, n_A=40)", 20, 40, 0.65),
@@ -361,7 +365,7 @@ def _calibrated_t_weight(h, J, n, grid, target, I_D, backend):
 
 
 def evaluate_rct_operating_characteristics(
-    *, n_sim=5000, seed=20261209, backend="auto", only_matched_t=False
+    *, n_sim=5000, seed=20261209, backend="auto", only_matched_t=False, only_pp=False
 ):
     """Block 2: two-arm RCT Type-I error and power under global and local drift."""
     active_backend = resolve_backend(backend)
@@ -387,12 +391,17 @@ def evaluate_rct_operating_characteristics(
     )
     if only_matched_t:
         methods = ("t_rMAP_matched",)
+    if only_pp:
+        methods = ("PP",)
+    full = not (only_matched_t or only_pp)
     results = {}
     for name, n_C, n_A, delta_alt in _RCT_DESIGNS:
         cfg = {"name": name, "n_C": n_C, "n_A": n_A, "delta_alt": delta_alt}
         grid = np.linspace(-9.0, 9.0, 1801)
         verify_grid = np.linspace(-9.0, 9.0, 3601)
-        if only_matched_t:
+        if only_pp:
+            agree_priors = {"PP": pp_prior_density(h0, J_hist, n_hist, grid)}
+        elif only_matched_t:
             target = elir_ess(
                 grid,
                 _ruip_density(h0, J_hist, n_hist, n_C, grid, backend=active_backend),
@@ -403,15 +412,17 @@ def evaluate_rct_operating_characteristics(
             target, w_match, p_mem = _matched_values(
                 h0, J_hist, n_hist, n_C, grid, 1.0, active_backend
             )
-        w_t = _calibrated_t_weight(
-            h0, J_hist, n_hist, grid, target, 1.0, active_backend
-        )
 
         def matched_t_prior(h_vec):
             return t_rmap_prior_density(h_vec, J_hist, n_hist, grid, w_map=w_t, df=3.0)
 
-        agree_priors = {"t_rMAP_matched": matched_t_prior(h0)}
-        if not only_matched_t:
+        if not only_pp:
+            w_t = _calibrated_t_weight(
+                h0, J_hist, n_hist, grid, target, 1.0, active_backend
+            )
+            agree_priors = {"t_rMAP_matched": matched_t_prior(h0)}
+
+        if full:
             agree_priors.update(
                 {
                     "rUIP": _ruip_density(
@@ -477,9 +488,13 @@ def evaluate_rct_operating_characteristics(
         del control_mass
 
         def evaluate_history(h_vec):
-            priors = {"t_rMAP_matched": matched_t_prior(h_vec)}
+            priors = (
+                {"PP": pp_prior_density(h_vec, J_hist, n_hist, grid)}
+                if only_pp
+                else {"t_rMAP_matched": matched_t_prior(h_vec)}
+            )
             t1, power = {}, {}
-            if not only_matched_t:
+            if full:
                 priors.update(
                     {
                         "rUIP": _ruip_density(
@@ -526,6 +541,7 @@ def evaluate_rct_operating_characteristics(
                         ),
                     }
                 )
+            if full or only_pp:
                 t1 = {
                     "NIP": round(
                         float(np.mean(ndtr((y_A_null - y_C) / se_diff) > 0.975)), 4
@@ -551,7 +567,7 @@ def evaluate_rct_operating_characteristics(
                     for name, rate in zip(priors, alt_rates, strict=True)
                 }
             )
-            if not only_matched_t:
+            if full:
                 for name, prior_exch in (("MEM", 0.5), ("MEM_matched", p_mem)):
                     p0 = mem_two_arm_superiority_batch(
                         h_vec,
@@ -579,7 +595,7 @@ def evaluate_rct_operating_characteristics(
                     power[name] = round(float(np.mean(p1 > 0.975)), 4)
             return t1, power
 
-        if not only_matched_t:
+        if full:
             fine_target = elir_ess(
                 verify_grid,
                 _ruip_density(
@@ -652,16 +668,16 @@ def evaluate_rct_operating_characteristics(
             "config": cfg,
             "n_sim": n_sim,
             "seed": seed,
-            "matched_trmap_w": round(w_t, 4),
-            "matched_trmap_weight": w_t,
-            "elir_ess_at_0": elir_at_0
-            if not only_matched_t
-            else {"t_rMAP_matched": elir_at_0["t_rMAP_matched"]},
+            "elir_ess_at_0": {m: elir_at_0[m] for m in methods},
             "drift_grid": drift_rows,
             "extra_conflicts": extra_rows,
             "summary": summary,
         }
-        if not only_matched_t:
+        if not only_pp:
+            results[name].update(
+                matched_trmap_w=round(w_t, 4), matched_trmap_weight=w_t
+            )
+        if full:
             results[name].update(
                 {
                     "matched_rmap_w": round(w_match, 4),
@@ -678,7 +694,9 @@ def evaluate_rct_operating_characteristics(
     return results
 
 
-def evaluate_fair_comparators(*, n_rep=2000, seed=20261210, backend="auto"):
+def evaluate_fair_comparators(
+    *, n_rep=2000, seed=20261210, backend="auto", only_pp_uip=False
+):
     """Block 3: matched-ESS single-parameter comparison at J=10 and J=100."""
     active_backend = resolve_backend(backend)
     rng = np.random.default_rng(seed)
@@ -706,60 +724,71 @@ def evaluate_fair_comparators(*, n_rep=2000, seed=20261210, backend="auto"):
         "HS_PB",
         "rUIP_local",
     )
+    if only_pp_uip:
+        methods = ("NIP", "PP", "UIP")
     out = {}
     for J_cur in (100, 10):
         grid = _canonical_grid(np.zeros(3), J_hist, n_hist, J_cur)
-        target, w_match, p_mem = _matched_values(
-            np.zeros(3), J_hist, n_hist, J_cur, grid, 1.0, active_backend
-        )
-        w_t = match_trmap_weight_by_elir_ess(
-            np.zeros(3),
-            J_hist,
-            n_hist,
-            grid,
-            target,
-            1.0,
-            df=3.0,
-            backend=active_backend,
-        )
+        if not only_pp_uip:
+            target, w_match, p_mem = _matched_values(
+                np.zeros(3), J_hist, n_hist, J_cur, grid, 1.0, active_backend
+            )
+            w_t = match_trmap_weight_by_elir_ess(
+                np.zeros(3),
+                J_hist,
+                n_hist,
+                grid,
+                target,
+                1.0,
+                df=3.0,
+                backend=active_backend,
+            )
         rows = []
         for label, shifts in scenarios:
             y = rng.standard_normal(n_rep) / math.sqrt(J_cur)
-            priors = {
-                "rUIP": _ruip_density(
-                    shifts, J_hist, n_hist, J_cur, grid, backend=active_backend
-                ),
-                "rMAP": rmap_prior_density(shifts, J_hist, n_hist, grid, w_map=0.8),
-                "rMAP_matched": rmap_prior_density(
-                    shifts, J_hist, n_hist, grid, w_map=w_match
-                ),
-                "t_rMAP": t_rmap_prior_density(
-                    shifts, J_hist, n_hist, grid, w_map=0.8, df=3.0
-                ),
-                "t_rMAP_matched": t_rmap_prior_density(
-                    shifts, J_hist, n_hist, grid, w_map=w_t, df=3.0
-                ),
-                "CP_cal": commensurate_prior_density(
-                    shifts, J_hist, n_hist, grid, p_spike=0.5
-                ),
-                "MEM": mem_prior_density(
-                    shifts, J_hist, n_hist, grid, backend=active_backend
-                ),
-                "MEM_matched": mem_prior_density(
-                    shifts,
-                    J_hist,
-                    n_hist,
-                    grid,
-                    prior_exch=p_mem,
-                    backend=active_backend,
-                ),
-                "HS_PB": hs_pb_prior_density(
-                    shifts, J_hist, n_hist, grid, backend=active_backend
-                ),
-                "rUIP_local": ruip_local_prior_density(
-                    shifts, J_hist, n_hist, grid, backend=active_backend
-                ),
-            }
+            if only_pp_uip:
+                priors = {
+                    "PP": pp_prior_density(shifts, J_hist, n_hist, grid),
+                    "UIP": uip_prior_density(
+                        shifts, J_hist, n_hist, J_cur, grid, n_draws=512
+                    ),
+                }
+            else:
+                priors = {
+                    "rUIP": _ruip_density(
+                        shifts, J_hist, n_hist, J_cur, grid, backend=active_backend
+                    ),
+                    "rMAP": rmap_prior_density(shifts, J_hist, n_hist, grid, w_map=0.8),
+                    "rMAP_matched": rmap_prior_density(
+                        shifts, J_hist, n_hist, grid, w_map=w_match
+                    ),
+                    "t_rMAP": t_rmap_prior_density(
+                        shifts, J_hist, n_hist, grid, w_map=0.8, df=3.0
+                    ),
+                    "t_rMAP_matched": t_rmap_prior_density(
+                        shifts, J_hist, n_hist, grid, w_map=w_t, df=3.0
+                    ),
+                    "CP_cal": commensurate_prior_density(
+                        shifts, J_hist, n_hist, grid, p_spike=0.5
+                    ),
+                    "MEM": mem_prior_density(
+                        shifts, J_hist, n_hist, grid, backend=active_backend
+                    ),
+                    "MEM_matched": mem_prior_density(
+                        shifts,
+                        J_hist,
+                        n_hist,
+                        grid,
+                        prior_exch=p_mem,
+                        backend=active_backend,
+                    ),
+                    "HS_PB": hs_pb_prior_density(
+                        shifts, J_hist, n_hist, grid, backend=active_backend
+                    ),
+                    "rUIP_local": ruip_local_prior_density(
+                        shifts, J_hist, n_hist, grid, backend=active_backend
+                    ),
+                }
             sd_nip = J_cur**-0.5
             sq_err = {"NIP": y**2}
             coverage = {"NIP": (np.abs(y) <= _Z975 * sd_nip).astype(float)}
@@ -796,12 +825,15 @@ def evaluate_fair_comparators(*, n_rep=2000, seed=20261210, backend="auto"):
         out[f"J_{J_cur}"] = {
             "J": J_cur,
             "canonical_grid_nodes": len(grid),
-            "rUIP_elir_ess": round(target, 2),
-            "matched_rmap_w": round(w_match, 4),
-            "matched_trmap_w": round(w_t, 4),
-            "matched_mem_prior_exch": round(p_mem, 4),
             "scenarios": rows,
         }
+        if not only_pp_uip:
+            out[f"J_{J_cur}"].update(
+                rUIP_elir_ess=round(target, 2),
+                matched_rmap_w=round(w_match, 4),
+                matched_trmap_w=round(w_t, 4),
+                matched_mem_prior_exch=round(p_mem, 4),
+            )
     return out
 
 
@@ -1848,6 +1880,22 @@ def _supplemental_priors(h, n_hist, n_D, grid, backend, *, w_rmap, w_trmap, p_me
     }
 
 
+def _supplemental_default_priors(h, n_hist, n_D, grid, backend, methods):
+    builders = {
+        "rMAP": lambda: rmap_prior_density(h, n_hist, n_hist, grid, w_map=0.8),
+        "CP_cal": lambda: commensurate_prior_density(
+            h, n_hist, n_hist, grid, p_spike=0.5
+        ),
+        "MEM": lambda: mem_prior_density(
+            h, n_hist, n_hist, grid, prior_exch=0.5, backend=backend
+        ),
+        "HS_PB": lambda: hs_pb_prior_density(h, n_hist, n_hist, grid, backend=backend),
+        "UIP": lambda: uip_prior_density(h, n_hist, n_hist, n_D, grid, n_draws=256),
+        "PP": lambda: pp_prior_density(h, n_hist, n_hist, grid),
+    }
+    return {method: builders[method]() for method in methods}
+
+
 def _rct_treatment_thresholds(grid, posterior_tail, cutoff):
     # Invert the smooth posterior tail on four adjacent treatment nodes.
     # Interpolation on the log scale retains accuracy for high cutoffs.
@@ -1875,7 +1923,7 @@ def _rct_treatment_thresholds(grid, posterior_tail, cutoff):
     return y[..., 0]
 
 
-def _evaluate_calibrated_rct(grid, backend, *, smoke=False):
+def _evaluate_calibrated_rct(grid, backend, *, smoke=False, only_defaults=False):
     drifts = sorted(set(_RCT_DRIFTS).union(round(i * 0.15, 2) for i in range(-10, 11)))
     n_shared = len(drifts)
     zero = drifts.index(0)
@@ -1894,24 +1942,40 @@ def _evaluate_calibrated_rct(grid, backend, *, smoke=False):
 
     designs = {}
     for name, n_C, n_T, delta_alt in _RCT_DESIGNS:
-        _, params = _supplemental_ess_match(n_hist, n_C, grid, backend)
-        priors = [
-            {
-                **_supplemental_priors(h, n_hist, n_C, grid, backend, **params),
-                "rUIP_pi35": _ruip_density(
-                    h, n_hist, n_hist, n_C, grid, pi0=0.35, backend=backend
-                ),
+        if only_defaults:
+            calibrated_params = {
+                "rMAP": {"w_rmap": 0.8},
+                "CP_cal": {"p_spike": 0.5},
+                "MEM": {"p_mem": 0.5},
+                "HS_PB": {},
+                "UIP": {},
+                "PP": {"alpha_prior": [1.0, 1.0]},
             }
-            for h in histories
-        ]
-        calibrated_params = {
-            "NIP": {},
-            "rUIP": {"pi0": _DEFAULT_PI0},
-            "rUIP_pi35": {"pi0": 0.35},
-            "rMAP_matched": {"w_rmap": params["w_rmap"]},
-            "t_rMAP_matched": {"w_trmap": params["w_trmap"]},
-            "MEM_matched": {"p_mem": params["p_mem"]},
-        }
+            priors = [
+                _supplemental_default_priors(
+                    h, n_hist, n_C, grid, backend, calibrated_params
+                )
+                for h in histories
+            ]
+        else:
+            _, params = _supplemental_ess_match(n_hist, n_C, grid, backend)
+            priors = [
+                {
+                    **_supplemental_priors(h, n_hist, n_C, grid, backend, **params),
+                    "rUIP_pi35": _ruip_density(
+                        h, n_hist, n_hist, n_C, grid, pi0=0.35, backend=backend
+                    ),
+                }
+                for h in histories
+            ]
+            calibrated_params = {
+                "NIP": {},
+                "rUIP": {"pi0": _DEFAULT_PI0},
+                "rUIP_pi35": {"pi0": 0.35},
+                "rMAP_matched": {"w_rmap": params["w_rmap"]},
+                "t_rMAP_matched": {"w_trmap": params["w_trmap"]},
+                "MEM_matched": {"p_mem": params["p_mem"]},
+            }
         y_control = z_control / math.sqrt(n_C)
         control_mass = np.exp(-0.5 * n_C * (grid - y_control[:, None]) ** 2)
         control_mass[:, [0, -1]] *= 0.5
@@ -1944,11 +2008,23 @@ def _evaluate_calibrated_rct(grid, backend, *, smoke=False):
                     rejection = ndtr(math.sqrt(n_T) * (delta - threshold))
                     return np.sum(control_weights * rejection, axis=-1)
 
+            def calibration_error(gamma):
+                return rates(gamma)[:n_shared].max() - 0.025
+
+            lo, hi = 0.95, 0.9999
+            if only_defaults:
+                # A strongly borrowing prior can need a cutoff above the
+                # legacy bracket to control the same shared-drift maximum.
+                if calibration_error(lo) < 0:
+                    lo = 0.5
+                while calibration_error(hi) > 0 and 1 - hi > 1e-12:
+                    hi = 1 - (1 - hi) / 10
+                if calibration_error(lo) < 0 or calibration_error(hi) > 0:
+                    raise ValueError(
+                        f"Cannot bracket the 2.5% cutoff for {name}, {method}"
+                    )
             cutoff = bisect(
-                lambda gamma: rates(gamma)[:n_shared].max() - 0.025,
-                0.95,
-                0.9999,
-                xtol=1e-10,
+                calibration_error, lo, hi, xtol=5e-15 if only_defaults else 1e-10
             )
             row = {"agreement_ess": agreement_ess, "calibrated_param": calibrated_param}
             for prefix, gamma in (("", 0.975), ("cal_", cutoff)):
@@ -1975,10 +2051,13 @@ def _evaluate_calibrated_rct(grid, backend, *, smoke=False):
                 "n_hist": n_hist.tolist(),
             },
             "drift_grid": drifts,
-            "matched_trmap_w": round(params["w_trmap"], 4),
-            "matched_trmap_weight": params["w_trmap"],
             "summary": summary,
         }
+        if not only_defaults:
+            designs[name].update(
+                matched_trmap_w=round(params["w_trmap"], 4),
+                matched_trmap_weight=params["w_trmap"],
+            )
     return designs
 
 
@@ -2009,7 +2088,7 @@ def _random_history_summary(draws, n_ess, nip_width, methods):
     }
 
 
-def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
+def _evaluate_random_history_gaussian(ess_grid, backend, smoke, *, only_defaults=False):
     seed = 20261211
     rng = np.random.default_rng(seed)
     n_rep = 40 if smoke else 1000
@@ -2022,7 +2101,6 @@ def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
     fit_nodes = slice(
         (len(ess_grid) - len(grid)) // 2, (len(ess_grid) + len(grid)) // 2
     )
-    target, params = _supplemental_ess_match(n_hist, J, ess_grid, backend)
     methods = (
         "NIP",
         "rUIP",
@@ -2032,6 +2110,10 @@ def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
         "MEM_matched",
         "UIP",
     )
+    if only_defaults:
+        methods = ("NIP", *_B8_RANDOM_ADDITIONS)
+    else:
+        target, params = _supplemental_ess_match(n_hist, J, ess_grid, backend)
     settings = (
         ("Agreement", 0.0, np.zeros((1, 3))),
         ("Local outlier (+0.75, rotated)", 0.0, 0.75 * np.eye(3)),
@@ -2050,15 +2132,20 @@ def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
             for rep, (h, current) in enumerate(zip(histories, y, strict=True)):
                 measure_ess = rep < n_ess
                 prior_grid = ess_grid if measure_ess else grid
-                priors = _supplemental_priors(
-                    h, n_hist, J, prior_grid, backend, **params
+                priors = _supplemental_default_priors(
+                    h,
+                    n_hist,
+                    J,
+                    prior_grid,
+                    backend,
+                    methods[1:] if only_defaults else ("rMAP", "UIP"),
                 )
-                priors["rMAP"] = rmap_prior_density(
-                    h, n_hist, n_hist, prior_grid, w_map=0.8
-                )
-                priors["UIP"] = uip_prior_density(
-                    h, n_hist, n_hist, J, prior_grid, n_draws=256
-                )
+                if not only_defaults:
+                    priors.update(
+                        _supplemental_priors(
+                            h, n_hist, J, prior_grid, backend, **params
+                        )
+                    )
                 for col, method in enumerate(methods[1:], start=1):
                     density = priors[method]
                     ess = (
@@ -2102,7 +2189,7 @@ def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
                 for idx, shift in enumerate(shifts)
             ]
         regimes[label] = result
-    return {
+    result = {
         "config": {
             "J": J,
             "K": len(n_hist),
@@ -2111,10 +2198,11 @@ def _evaluate_random_history_gaussian(ess_grid, backend, smoke):
             "n_rep": n_rep,
             "seed": seed,
         },
-        "agreement_ess": target,
-        "calibrated_params": params,
         "regimes": regimes,
     }
+    if not only_defaults:
+        result.update(agreement_ess=target, calibrated_params=params)
+    return result
 
 
 def evaluate_rct_calibrated_and_random_history(*, backend="auto", smoke=False):
@@ -2134,6 +2222,7 @@ def evaluate_rct_calibrated_and_random_history(*, backend="auto", smoke=False):
 # Endpoint benchmark and trial-specific simulation designs (Blocks 6 and 7)
 
 _METHODS = ("NIP", "PP", "CP", "rMAP", "rMAP_matched", "UIP", "rUIP")
+_B6_DEFAULTS = ("NIP", "rUIP", "rMAP", "CP_active", "MEM", "HS_PB", "UIP", "PP")
 _SCHEMA_B6 = "route-b-b6-v1"
 _SCHEMA_B7 = "route-b-b7-v1"
 
@@ -2172,11 +2261,17 @@ def _prior_density(
             pp_prior_density(h, J, n, grid, base_var_mult=10.0),
             float,
         )
-    if method == "CP":
+    if method in ("CP", "CP_active"):
         return np.asarray(
-            commensurate_prior_density(h, J, n, grid, p_spike=0.01),
+            commensurate_prior_density(
+                h, J, n, grid, p_spike=0.5 if method == "CP_active" else 0.01
+            ),
             float,
         )
+    if method == "MEM":
+        return mem_prior_density(h, J, n, grid, prior_exch=0.5, backend=backend)
+    if method == "HS_PB":
+        return hs_pb_prior_density(h, J, n, grid, backend=backend)
     if method in ("rMAP", "rMAP_matched"):
         weight = 0.8 if method == "rMAP" else float(matched_weight)
         return np.asarray(
@@ -2636,6 +2731,7 @@ def _evaluate_cell(
     backend: str,
     smoke: bool,
     stress: str | None,
+    methods=_METHODS,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, np.ndarray], float]:
     grid = _grid_for(outcome, expected_h, truth, current_information, smoke=smoke)
     if outcome == "Continuous":
@@ -2644,9 +2740,11 @@ def _evaluate_cell(
         unit_D = float(expit(truth) * expit(-truth))
     else:
         unit_D = max(current_information / n_D, 1e-8)
-    matched = _matched_rmap_weight(
-        expected_h, target_J, n_hist, n_D, grid, unit_D, backend=backend
-    )
+    matched = 0.0
+    if "rMAP_matched" in methods:
+        matched = _matched_rmap_weight(
+            expected_h, target_J, n_hist, n_D, grid, unit_D, backend=backend
+        )
     loglik, _ = _current_loglik_batch(
         outcome, grid, truth, n_D, current_information, n_rep, rng, stress=stress
     )
@@ -2656,7 +2754,11 @@ def _evaluate_cell(
     # Historical summaries are fixed by the scenario.  Each prior is therefore
     # constructed exactly once and all paired current replicates update it in a
     # vectorized grid calculation.
-    for method in _METHODS:
+    # Advance the legacy prior seed stream even when replaying a subset.
+    for method in (*_METHODS, *_B6_ADDITIONS):
+        seed = int(rng.integers(0, 2**32 - 1))
+        if method not in methods:
+            continue
         prior = _prior_density(
             method,
             expected_h,
@@ -2665,7 +2767,7 @@ def _evaluate_cell(
             n_D,
             grid,
             backend=backend,
-            seed=int(rng.integers(0, 2**32 - 1)),
+            seed=seed,
             matched_weight=matched,
             smoke=smoke,
         )
@@ -2690,9 +2792,9 @@ def _evaluate_cell(
             nip_mse,
             nip_width,
         )
-        for method in _METHODS
+        for method in methods
     }
-    squared_error = {m: (estimates[m] - truth) ** 2 for m in _METHODS}
+    squared_error = {m: (estimates[m] - truth) ** 2 for m in methods}
     return summary, squared_error, matched
 
 
@@ -2885,9 +2987,9 @@ def _mechanism_curves(*, backend: str, smoke: bool) -> dict[str, Any]:
 
 
 def _paired_mse_bootstrap(cell, n_boot, rng):
-    errors = np.stack([cell[method] for method in _METHODS])
+    errors = np.stack(list(cell.values()))
     n_rep = errors.shape[1]
-    estimates = np.empty((n_boot, len(_METHODS)))
+    estimates = np.empty((n_boot, len(errors)))
     for start in range(0, n_boot, 64):
         end = min(start + 64, n_boot)
         indices = rng.integers(n_rep, size=(end - start, n_rep))
@@ -2895,9 +2997,9 @@ def _paired_mse_bootstrap(cell, n_boot, rng):
     return errors.mean(axis=1), estimates
 
 
-def _ratio_record(point, draws, reference):
-    numerator = _METHODS.index("rUIP")
-    denominator = _METHODS.index(reference)
+def _ratio_record(point, draws, reference, methods):
+    numerator = methods.index("rUIP")
+    denominator = methods.index(reference)
     lo, hi = np.quantile(draws[:, numerator] / draws[:, denominator], [0.025, 0.975])
     return {
         "method": "rUIP",
@@ -2908,9 +3010,12 @@ def _ratio_record(point, draws, reference):
     }
 
 
-def _overall_risk_ratios(primary, bootstrap_rep, rng):
+def _overall_risk_ratios(
+    primary, bootstrap_rep, rng, methods=_METHODS, references=None
+):
     """Resample paired replicates within cells, then combine cell and family risks."""
-    references = [method for method in _METHODS if method != "rUIP"]
+    if references is None:
+        references = [method for method in methods if method != "rUIP"]
     raw, standardized_point, standardized_draws = [], [], []
     for outcome, cells in primary.items():
         samples = [_paired_mse_bootstrap(cell, bootstrap_rep, rng) for _, cell in cells]
@@ -2920,7 +3025,9 @@ def _overall_risk_ratios(primary, bootstrap_rep, rng):
             raw.append(
                 {
                     "outcome": outcome,
-                    **_ratio_record(point.mean(axis=0), draws.mean(axis=0), ref),
+                    **_ratio_record(
+                        point.mean(axis=0), draws.mean(axis=0), ref, methods
+                    ),
                 }
             )
         families = np.array([scenario.family for scenario, _ in cells])
@@ -2932,11 +3039,13 @@ def _overall_risk_ratios(primary, bootstrap_rep, rng):
             standardized_draws.append(d / d[:, :1])
     point = np.mean(standardized_point, axis=0)
     draws = np.mean(standardized_draws, axis=0)
-    standardized = [_ratio_record(point, draws, ref) for ref in references]
+    standardized = [_ratio_record(point, draws, ref, methods) for ref in references]
     return raw, standardized
 
 
-def _family_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _family_summary(
+    records: list[dict[str, Any]], methods=_METHODS
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     by_family = sorted({r["family"] for r in records if r["family"] != "Stress"})
     keys = sorted({(r["family"], r["profile"]) for r in records})
@@ -2947,7 +3056,7 @@ def _family_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for r in records
             if r["family"] == family and (profile == "all" or r["profile"] == profile)
         ]
-        for method in _METHODS:
+        for method in methods:
             metrics = [r["methods"][method] for r in subset]
             mse = float(np.mean([m["mse"] for m in metrics]))
             nip_mse = float(np.mean([r["methods"]["NIP"]["mse"] for r in subset]))
@@ -3356,6 +3465,7 @@ _SIMULATION_BLOCKS = (1, 2, 3, 4, 6, 8)
 _CLINICAL_BLOCKS = (5, 7)
 _BLOCK1 = "block1_elir_ess"
 _BLOCK2 = "block2_rct_operating_chars"
+_BLOCK3 = "block3_fair_comparators"
 _BLOCK4 = "block4_sensitivity_and_runtime"
 _BLOCK5 = "block5_observed_clinical"
 _BLOCK6 = "block6_tri_outcome_benchmark"
@@ -3378,6 +3488,9 @@ def _proportion_mcse(proportion, n):
 def summarize_mcse(results):
     """Summarize Monte Carlo precision across method-by-setting cells."""
     summary = {}
+    unified_defaults = results.get(_BLOCK6, {}).get("default_methods") == list(
+        _B6_DEFAULTS
+    )
     if _BLOCK6 in results:
         primary, stress = [], []
         for endpoint in results[_BLOCK6]["outcomes"].values():
@@ -3388,6 +3501,8 @@ def summarize_mcse(results):
             for cell in cells:
                 baseline = cell["methods"]["NIP"]
                 for name, metrics in cell["methods"].items():
+                    if unified_defaults and name not in _B6_DEFAULTS:
+                        continue
                     n = cell["n_rep"] - metrics["failures"]
                     coverage.append(_proportion_mcse(metrics["coverage"], n))
                     mse.append(metrics["mcse_mse"])
@@ -3414,8 +3529,13 @@ def summarize_mcse(results):
         for design in results[_BLOCK2].values():
             for row in design["drift_grid"] + design["extra_conflicts"]:
                 n = design["n_sim"]
-                type1.extend(_proportion_mcse(p, n) for p in row["type1"].values())
-                power.extend(_proportion_mcse(p, n) for p in row["power"].values())
+                methods = (
+                    (*_DEFAULT_BENCHMARKS, "rUIP_pi35", "rUIP_pi80", "rUIP_local")
+                    if unified_defaults
+                    else row["type1"]
+                )
+                type1.extend(_proportion_mcse(row["type1"][m], n) for m in methods)
+                power.extend(_proportion_mcse(row["power"][m], n) for m in methods)
         summary["table_2"] = {
             "n_method_cells": len(type1),
             "type1": _mcse_range(type1),
@@ -3474,9 +3594,14 @@ def _evaluate_blocks(result, block_numbers, *, backend, smoke, verbose):
 
 def run_full_evaluation(*, backend="auto", verbose=False, smoke=False):
     """Run all eight study blocks, with smaller batches for smoke verification."""
-    return _evaluate_blocks(
+    start = time.perf_counter()
+    result = _evaluate_blocks(
         {}, range(1, 9), backend=backend, smoke=smoke, verbose=verbose
     )
+    if not smoke:
+        refresh_main9(result, backend=result["backend"])
+        result["elapsed_seconds"] = round(time.perf_counter() - start, 2)
+    return result
 
 
 def _refresh_matched_t(results, backend):
@@ -3561,6 +3686,260 @@ def refresh_plan_b(results, *, backend="auto"):
     return results
 
 
+def _refresh_main9_tri_outcome(block, backend):
+    cfg = block["config"]
+    master = np.random.default_rng(cfg["seed"])
+    roster = _scenario_roster()
+    replay_methods = ("NIP", "rUIP", *_B6_ADDITIONS)
+    raw_primary = {}
+    stress_rows = []
+    local_strata = block["equal_scenario"]["local_strata"]
+    for outcome in ("Continuous", "Binary", "Survival"):
+        endpoint = block["outcomes"][outcome]
+        rows = endpoint["scenarios"]
+        primary = []
+        raw_primary[outcome] = []
+        for scenario, row in zip(roster + _stress_roster(outcome), rows, strict=True):
+            is_stress = scenario.family == "Stress"
+            if (
+                row["scenario_id"] != scenario.scenario_id
+                or row["family"] != scenario.family
+                or row["profile"] != scenario.profile
+                or row["delta_G"] != scenario.delta_g
+                or row["delta"] != list(scenario.local)
+                or row["n_rep"] != cfg["n_rep_used"]
+            ):
+                raise ValueError(
+                    f"Block 6 scenario mismatch for {outcome}: {row['scenario_id']}"
+                )
+            theta, J, n, n_D, current_J = _design_for_scenario(outcome, scenario)
+            h = theta + scenario.delta_g + np.asarray(scenario.local, float)
+            cell_seed = int(master.integers(0, 2**63 - 1))
+            metrics, errors, _ = _evaluate_cell(
+                outcome,
+                h,
+                J,
+                n,
+                n_D,
+                theta,
+                current_J,
+                n_rep=row["n_rep"],
+                rng=np.random.default_rng(cell_seed),
+                backend=backend,
+                smoke=cfg["smoke"],
+                stress=scenario.stress,
+                methods=("NIP", *_B6_ADDITIONS) if is_stress else replay_methods,
+            )
+            for method in ("NIP",) if is_stress else ("NIP", "rUIP"):
+                if any(
+                    not math.isclose(value, row["methods"][method][key], abs_tol=1e-10)
+                    for key, value in metrics[method].items()
+                ):
+                    raise ValueError(
+                        f"Block 6 replay mismatch for {outcome}, {scenario.scenario_id}, {method}"
+                    )
+            row["methods"].update({m: metrics[m] for m in _B6_ADDITIONS})
+            if is_stress:
+                all_metrics = row["methods"]
+                stress_rows.append(
+                    {
+                        "outcome": outcome,
+                        "scenario_id": scenario.scenario_id,
+                        "mse_ratio_to_nip": {
+                            m: all_metrics[m]["mse_ratio"] for m in _B6_DEFAULTS
+                        },
+                        "coverage_pct": {
+                            m: 100 * all_metrics[m]["coverage"] for m in _B6_DEFAULTS
+                        },
+                        "rUIP_mse_ratio": {
+                            m: all_metrics["rUIP"]["mse"] / all_metrics[m]["mse"]
+                            for m in _B6_DEFAULTS
+                            if m != "rUIP"
+                        },
+                    }
+                )
+            else:
+                primary.append(row)
+                raw_primary[outcome].append((scenario, errors))
+
+        endpoint["family_summary"].extend(_family_summary(rows, _B6_ADDITIONS))
+        shared = [row for row in primary if row["family"] == "Shared"]
+        local = [row for row in primary if row["family"] == "Local"]
+        endpoint["peak_shared_shift_mse_ratio"] = {
+            m: max(row["methods"][m]["mse_ratio"] for row in shared)
+            for m in _B6_DEFAULTS
+        }
+        endpoint["local_conflict_mean_mse_ratio"] = {
+            m: float(np.mean([row["methods"][m]["mse_ratio"] for row in local]))
+            for m in _B6_DEFAULTS
+        }
+        endpoint["shared_shift_curve"] = _benchmark_curve(
+            shared, "delta_G", lambda r: r["delta_G"]
+        )
+        endpoint["local_conflict_curve"] = _benchmark_curve(
+            local, "abs_delta", lambda r: max(map(abs, r["delta"]))
+        )
+        for stratum in ("small_moderate", "large"):
+            subset = [row for row in local if row["stratum"] == stratum]
+            for summary in _family_summary(subset, _B6_ADDITIONS):
+                if summary["profile"] == "all":
+                    local_strata.append(
+                        {
+                            "outcome": outcome,
+                            "stratum": stratum,
+                            **{
+                                key: summary[key]
+                                for key in (
+                                    "method",
+                                    "mse_ratio",
+                                    "coverage",
+                                    "width_ratio",
+                                    "n_scenarios",
+                                )
+                            },
+                        }
+                    )
+
+    raw, standardized = _overall_risk_ratios(
+        raw_primary, cfg["bootstrap_rep"], master, replay_methods, _B6_ADDITIONS
+    )
+    block["equal_scenario"]["R_raw"].extend(raw)
+    block["equal_scenario"]["R_std"].extend(standardized)
+    block["stress"]["rows"] = stress_rows
+    block["methods"].extend(_B6_ADDITIONS)
+    block["default_methods"] = list(_B6_DEFAULTS)
+
+
+def _benchmark_curve(rows, coordinate, position):
+    grouped = {}
+    for row in rows:
+        key = (row["profile"], position(row))
+        grouped.setdefault(key, []).append(row)
+    return [
+        {
+            "profile": profile,
+            coordinate: value,
+            "mse_ratio": {
+                m: float(np.mean([row["methods"][m]["mse_ratio"] for row in cells]))
+                for m in _B6_DEFAULTS
+            },
+        }
+        for (profile, value), cells in sorted(grouped.items())
+    ]
+
+
+def _main9_benchmark_ratios(block):
+    equal_scenario = block["equal_scenario"]
+    raw = {}
+    family_ratios = {method: [] for method in _B6_DEFAULTS}
+    for outcome, endpoint in block["outcomes"].items():
+        primary = [
+            row["methods"] for row in endpoint["scenarios"] if row["family"] != "Stress"
+        ]
+        nip_risk = sum(cell["NIP"]["mse"] for cell in primary)
+        raw[outcome] = {
+            m: sum(cell[m]["mse"] for cell in primary) / nip_risk for m in _B6_DEFAULTS
+        }
+        for row in endpoint["family_summary"]:
+            if row["profile"] == "all" and row["method"] in family_ratios:
+                family_ratios[row["method"]].append(row["mse_ratio"])
+    equal_scenario["R_raw_to_nip"] = raw
+    equal_scenario["R_std_to_nip"] = {
+        m: float(np.mean(ratios)) for m, ratios in family_ratios.items()
+    }
+
+
+def refresh_main9(results, *, backend="auto"):
+    """Add the Main 9 benchmark defaults to a complete production evaluation."""
+    if results.get("smoke") or any(
+        key not in results
+        for key in (_BLOCK2, _BLOCK3, _BLOCK5, _BLOCK6, _BLOCK7, _BLOCK8)
+    ):
+        raise ValueError(
+            "A complete production evaluation is required. Run --all first."
+        )
+    block6 = results[_BLOCK6]
+    if block6.get("default_methods") == list(_B6_DEFAULTS):
+        _main9_benchmark_ratios(block6)
+        results["mcse_summary"] = summarize_mcse(results)
+        return results
+    if backend == "auto":
+        backend = results.get("backend", "auto")
+    backend = resolve_backend(backend)
+    print("Adding Block 2 PP and Block 3 PP/UIP", flush=True)
+    block2 = results[_BLOCK2]
+    n_sim, seed = next((d["n_sim"], d["seed"]) for d in block2.values())
+    for name, replay in evaluate_rct_operating_characteristics(
+        n_sim=n_sim, seed=seed, backend=backend, only_pp=True
+    ).items():
+        cached = block2[name]
+        if any(cached[key] != replay[key] for key in ("config", "n_sim", "seed")):
+            raise ValueError(f"Block 2 design mismatch: {name}")
+        for key, label in (("drift_grid", "delta_G"), ("extra_conflicts", "scenario")):
+            for old, new in zip(cached[key], replay[key], strict=True):
+                if old[label] != new[label] or any(
+                    old[rate]["NIP"] != new[rate]["NIP"] for rate in ("type1", "power")
+                ):
+                    raise ValueError(f"Block 2 replay mismatch: {name}, {old[label]}")
+                for rate in ("type1", "power"):
+                    old[rate]["PP"] = new[rate]["PP"]
+        for key in ("summary", "elir_ess_at_0"):
+            cached[key]["PP"] = replay[key]["PP"]
+
+    block3 = results[_BLOCK3]
+    n_rep = block3["J_100"]["scenarios"][0]["n_rep"]
+    for name, replay in evaluate_fair_comparators(
+        n_rep=n_rep, backend=backend, only_pp_uip=True
+    ).items():
+        cached = block3[name]
+        if cached["canonical_grid_nodes"] != replay["canonical_grid_nodes"]:
+            raise ValueError(f"Block 3 grid mismatch: {name}")
+        for old, new in zip(cached["scenarios"], replay["scenarios"], strict=True):
+            if (
+                old["scenario"] != new["scenario"]
+                or old["n_rep"] != new["n_rep"]
+                or old["metrics"]["NIP"] != new["metrics"]["NIP"]
+            ):
+                raise ValueError(f"Block 3 replay mismatch: {name}, {old['scenario']}")
+            old["metrics"].update({m: new["metrics"][m] for m in ("PP", "UIP")})
+
+    print("Adding Block 6 CP, MEM and HS-PB", flush=True)
+    _refresh_main9_tri_outcome(block6, block6["config"]["backend_used"])
+
+    print("Adding Block 8 calibrated RCT and random-history defaults", flush=True)
+    block8 = results[_BLOCK8]
+    ess_grid = np.linspace(-9.0, 9.0, 1801)
+    for name, replay in _evaluate_calibrated_rct(
+        ess_grid, backend, only_defaults=True
+    ).items():
+        design = block8["rct_error_calibrated"][name]
+        if any(design[key] != replay[key] for key in ("config", "drift_grid")):
+            raise ValueError(f"Block 8 calibrated RCT design mismatch: {name}")
+        design["summary"].update(replay["summary"])
+
+    cached = block8["random_history_gaussian"]
+    replay = _evaluate_random_history_gaussian(
+        ess_grid, backend, False, only_defaults=True
+    )
+    if cached["config"] != replay["config"]:
+        raise ValueError("Block 8 random-history design mismatch")
+    for label, regime in replay["regimes"].items():
+        old = cached["regimes"][label]
+        for original, new in zip(
+            [old, *old.get("per_source", [])],
+            [regime, *regime.get("per_source", [])],
+            strict=True,
+        ):
+            if original["metrics"]["NIP"] != new["metrics"]["NIP"]:
+                raise ValueError(f"Block 8 random-history replay mismatch: {label}")
+            original["metrics"].update(
+                {m: new["metrics"][m] for m in _B8_RANDOM_ADDITIONS}
+            )
+    _main9_benchmark_ratios(block6)
+    results["mcse_summary"] = summarize_mcse(results)
+    return results
+
+
 def _load_results(path):
     result = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(result, dict):
@@ -3601,6 +3980,11 @@ def main():
         help="Update only Plan B fields in a production evaluation.",
     )
     modes.add_argument(
+        "--main9-refresh",
+        action="store_true",
+        help="Add Main 9 default benchmarks to a production evaluation.",
+    )
+    modes.add_argument(
         "--smoke",
         action="store_true",
         help="Run all eight blocks with reduced replicate counts.",
@@ -3621,6 +4005,8 @@ def main():
             )
         elif args.plan_b_refresh:
             result = refresh_plan_b(_load_results(path), backend=args.backend)
+        elif args.main9_refresh:
+            result = refresh_main9(_load_results(path), backend=args.backend)
         else:
             result = _load_results(path) if path.exists() else {}
             if result.get("smoke"):

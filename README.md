@@ -94,7 +94,7 @@ Other benchmarks in `methods.py` are `NonInformativePrior`, `StudentTRMAPPrior`,
 
 ## Reproducing the Paper
 
-Run all eight blocks from the repository root, then generate the PDF and PNG figures.
+Run these commands from the repository root. `--all` writes the evaluation JSON with the paper's eight default methods.
 
 ```sh
 python reproduce.py --all
@@ -102,14 +102,15 @@ python figures.py --input results/sim_evaluation/evaluation_results.json --fig-d
 python -m pytest -q tests/test_ruip.py
 ```
 
-To run the simulations and clinical analyses separately, use the same output path for both commands. Each run keeps the other blocks in that JSON.
+To run the simulations and clinical analyses separately, use the same JSON path for all three commands.
 
 ```sh
 python reproduce.py --simulations
 python reproduce.py --clinical
+python reproduce.py --main9-refresh
 ```
 
-`--simulations` runs Blocks 1–4, 6, and 8. `--clinical` runs the observed clinical fits, clinical sensitivities, and unified plasmode evaluations. All reproduction commands accept `--backend auto|c|python` and an optional `--output PATH`.
+`--simulations` runs Blocks 1–4, 6, and 8. `--clinical` runs the observed fits, sensitivities, and plasmodes. Use `--main9-refresh` to add the eight-method results to a complete production JSON. All reproduction commands accept `--backend auto|c|python` and an optional `--output PATH`.
 
 ```sh
 python reproduce.py --smoke

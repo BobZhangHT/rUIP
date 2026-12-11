@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import re
-import warnings
 from collections import defaultdict
 from pathlib import Path
 from shutil import copyfile
@@ -71,17 +70,19 @@ plt.rcParams.update(
     }
 )
 
+CP_STYLE = ("#999933", "+", (0, (2, 1.4)), "CP")
 METHOD_STYLES = MappingProxyType(
     {
         "rUIP": ("#0072B2", "o", "-", "rUIP"),
-        "rUIP_pi35": ("#332288", "H", (0, (5, 2)), r"rUIP ($\pi_0=0.35$)", True),
-        "rUIP_pi80": ("#56B4E9", "*", ":", r"rUIP ($\pi_0=0.80$)"),
-        "rMAP": ("#D55E00", "s", "--", r"rMAP ($w=0.8$)"),
+        "rUIP_pi35": ("#332288", "H", (0, (5, 2)), "rUIP (0.35)", True),
+        "rUIP_pi80": ("#56B4E9", "*", ":", "rUIP (0.80)"),
+        "rMAP": ("#D55E00", "s", "--", "rMAP"),
         "rMAP_w50": ("#A64B26", "8", (0, (3, 2, 1, 2)), r"rMAP ($w=0.5$)"),
         "rMAP_matched": ("#E69F00", "v", (0, (4, 1.5)), "rMAP (ESS-matched)"),
         "t_rMAP": ("#8C564B", "d", "-.", "t-rMAP"),
         "t_rMAP_matched": ("#7A3B58", ">", (0, (2.5, 1.2)), "t-rMAP-M"),
-        "CP_cal": ("#999933", "+", (0, (2, 1.4)), "CP (calibrated)"),
+        "CP_cal": CP_STYLE,
+        "CP_active": CP_STYLE,
         "MEM": ("#CC79A7", "D", ":", "MEM"),
         "MEM_matched": ("#009E73", "<", (0, (5, 1.5, 1, 1.5)), "MEM (ESS-matched)"),
         "HS_PB": ("#AA3377", "x", (0, (3, 1, 1, 1, 1, 1)), "HS-PB"),
@@ -89,13 +90,17 @@ METHOD_STYLES = MappingProxyType(
         "PP": ("#B8A038", "p", (0, (6, 2)), "PP"),
         "CP": ("#7F7F7F", "P", (0, (1.5, 1.5)), "CP"),
         "rUIP_local": ("#882255", "h", (0, (4, 1, 1, 1)), "rUIP-local"),
-        "NIP": ("#000000", "X", ":", "NIP (current-only)"),
+        "NIP": ("#000000", "X", ":", "NIP"),
         "MEM_factorized": ("#884677", "D", (0, (3, 1.5)), "MEM"),
         "rUIP_floor0": ("#475569", "s", "--", "rUIP (no floor)", True),
-        "rMAP_design_floor": ("#D55E00", "v", ":", "rMAP + design floor"),
     }
 )
 STYLE = METHOD_STYLES
+DEFAULT_METHODS = ("rUIP", "rMAP", "CP_cal", "MEM", "HS_PB", "UIP", "PP", "NIP")
+TRI_OUTCOME_METHODS = tuple(
+    "CP_active" if method == "CP_cal" else method for method in DEFAULT_METHODS
+)
+CLINICAL_METHODS = ("NIP", "rUIP", "rUIP_pi35", *DEFAULT_METHODS[1:-1])
 METHOD_KEYS = MappingProxyType({name.lower(): name for name in STYLE})
 REFERENCE = dict(color="#707070", linestyle=":", linewidth=0.8)
 DIRECTION_STYLES = (
@@ -133,7 +138,21 @@ def canon(name):
 def method_style(method, *, point=False):
     method = canon(method)
     color, marker, line, label, *hollow = STYLE[method]
-    point_size = {"rUIP": 7.0, "t_rMAP": 8.5, "t_rMAP_matched": 8.0}
+    cp_point = point and method in ("CP_active", "CP_cal")
+    point_size = {
+        "rUIP": 7.0,
+        "CP_active": 6.8,
+        "CP_cal": 6.8,
+        "t_rMAP": 8.5,
+        "t_rMAP_matched": 8.0,
+    }
+    zorder = 3
+    if method == "rUIP":
+        zorder = 5
+    elif cp_point:
+        zorder = 4.5
+    elif point and method in ("t_rMAP", "t_rMAP_matched"):
+        zorder = 2.8
     return dict(
         color=color,
         marker=marker,
@@ -143,16 +162,9 @@ def method_style(method, *, point=False):
         markersize=point_size.get(method, 5.8) if point else 3.8,
         markerfacecolor="white" if hollow else color,
         markeredgecolor=color,
-        markeredgewidth=0.8,
-        zorder=5
-        if method == "rUIP"
-        else (2.8 if point and method in ("t_rMAP", "t_rMAP_matched") else 3),
+        markeredgewidth=1.4 if cp_point else 0.8,
+        zorder=zorder,
     )
-
-
-def ordered(names):
-    available = {canon(x) for x in names}
-    return [x for x in STYLE if x in available] + sorted(available.difference(STYLE))
 
 
 def number(value, default=math.nan):
@@ -209,7 +221,7 @@ def find_key(obj, names):
     return None
 
 
-# Each of these main8/main8_supplement figures uses width=\linewidth.
+# The manuscript figures use width=\linewidth.
 # geometry reports 452.9679 TeX pt (72.27 pt/in). Matplotlib uses 72 pt/in.
 MANUSCRIPT_WIDTH_IN = 452.9679 / 72.27
 OUTPUT_ALIASES = MappingProxyType(
@@ -369,7 +381,7 @@ def is_joint(row):
     )
 
 
-def plot_lines(ax, rows, methods, xkey, field, profile=None, *, labels=None):
+def plot_lines(ax, rows, methods, xkey, field, profile=None):
     for method_name in methods:
         points = []
         for row in rows:
@@ -383,17 +395,14 @@ def plot_lines(ax, rows, methods, xkey, field, profile=None, *, labels=None):
                 points.append((x, y))
         if points:
             x, y = np.asarray(sorted(points)).T
-            appearance = method_style(method_name)
-            if labels and method_name in labels:
-                appearance["label"] = labels[method_name]
-            ax.plot(x, y, **appearance)
+            ax.plot(x, y, **method_style(method_name))
 
 
 def make_global(data, directory):
     outcomes = normalise_outcomes(data)
     if not outcomes:
         return False
-    methods = ("rUIP", "rMAP", "rMAP_matched", "UIP", "NIP")
+    methods = ("rUIP", "rMAP", "MEM", "UIP", "NIP")
     shared, local = defaultdict(list), defaultdict(list)
     for outcome in ("Continuous", "Binary", "Survival"):
         for row in outcomes.get(outcome, ()):
@@ -413,6 +422,7 @@ def make_global(data, directory):
     )
     metrics = (("mse_ratio", 1.0), ("coverage", 0.95), ("width_ratio", 1.0))
     shared_ticks = (-0.90, -0.60, -0.45, -0.30, -0.15, 0, 0.15, 0.30, 0.45, 0.60, 0.90)
+    major_shared = (-0.90, -0.60, -0.30, 0, 0.30, 0.60, 0.90)
     local_ticks = (0.0, 0.25, 0.45, 0.75)
     for col, (groups, ticks, tick_labels, title, xlabel) in enumerate(
         (
@@ -445,22 +455,31 @@ def make_global(data, directory):
                     for field, _ in metrics
                 }
                 for method in methods
+                if all(method in row["methods"] for row in scenarios)
             }
             rows.append({"x": x, "methods": means})
         for ax, (field, ref) in zip(axes[:, col], metrics, strict=True):
             ax.axhline(ref, **REFERENCE)
-            plot_lines(
-                ax,
-                rows,
-                methods,
-                "x",
-                field,
-                labels={"rMAP_matched": "rMAP (ESS-targeted)"},
-            )
+            plot_lines(ax, rows, methods, "x", field)
             grid(ax)
         axes[0, col].set_title(title, fontweight="bold")
-        axes[-1, col].set_xticks(ticks, tick_labels, fontsize=7)
-        axes[-1, col].set_xlabel(xlabel)
+        xaxis = axes[-1, col]
+        if groups is shared:
+            xaxis.set_xticks(
+                major_shared,
+                [
+                    label
+                    for tick, label in zip(ticks, tick_labels)
+                    if tick in major_shared
+                ],
+                fontsize=7,
+            )
+            xaxis.set_xticks(
+                [tick for tick in ticks if tick not in major_shared], minor=True
+            )
+        else:
+            xaxis.set_xticks(ticks, tick_labels, fontsize=7)
+        xaxis.set_xlabel(xlabel)
         if groups is local:
             endpoint = rows[-1]["methods"]
             axes[0, col].text(
@@ -475,16 +494,24 @@ def make_global(data, directory):
                 fontsize=7.3,
                 color="#41464C",
             )
-    plt.setp(
-        axes[-1, 0].get_xticklabels(), rotation=40, ha="right", rotation_mode="anchor"
-    )
     axes[0, 0].set_ylabel("MSE relative to NIP")
+    risk_values = np.concatenate(
+        [line.get_ydata() for ax in axes[0] for line in ax.lines]
+    )
+    if np.all(risk_values > 0) and risk_values.max() / risk_values.min() >= 4:
+        ax = axes[0, 0]
+        ax.set_yscale("log")
+        low, high = ax.get_ylim()
+        ticks = (0.1, 0.2, 0.3, 0.5, 0.7, 1, 1.5, 2, 3, 5, 8, 12, 20)
+        ax.set_yticks([tick for tick in ticks if low <= tick <= high])
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
+        ax.yaxis.set_minor_formatter(NullFormatter())
     axes[1, 0].set_ylabel("95% CrI coverage")
-    axes[1, 0].set_ylim(0.85, 0.995)
-    axes[1, 0].set_yticks((0.85, 0.90, 0.95, 0.99))
+    low, high = axes[1, 0].get_ylim()
+    axes[1, 0].set_ylim(min(0.85, low), min(1.005, max(0.995, high)))
     axes[2, 0].set_ylabel("95% CrI width relative to NIP")
-    axes[2, 0].set_ylim(0.76, 1.09)
-    axes[2, 0].set_yticks((0.80, 0.85, 0.90, 0.95, 1.00, 1.05))
+    low, high = axes[2, 0].get_ylim()
+    axes[2, 0].set_ylim(min(0.76, low), max(1.09, high))
     fig.align_xlabels(axes[-1, :])
     legend_outside(fig, axes, 5)
     save(fig, directory, "main4_s1_17_global")
@@ -511,19 +538,10 @@ def make_supp(data, directory, profile, stem):
     )
     for col, (outcome, all_rows) in enumerate(outcomes.items()):
         rows = [x for x in all_rows if is_global(x)]
-        methods = ordered({m for x in rows for m in x["methods"]})
         for r, (field, ylabel, ref) in enumerate(specs):
             ax = axes[r, col]
             ax.axhline(ref, **REFERENCE)
-            plot_lines(
-                ax,
-                rows,
-                methods,
-                "delta_G",
-                field,
-                profile,
-                labels={"rMAP_matched": "rMAP (ESS-targeted)"},
-            )
+            plot_lines(ax, rows, TRI_OUTCOME_METHODS, "delta_G", field, profile)
             grid(ax)
             if col == 0:
                 ax.set_ylabel(ylabel)
@@ -698,15 +716,7 @@ def make_rct(data, directory):
 
     lo, hi = bounds
     padding = 0.02 * max(hi - lo, 1)
-    methods = (
-        "rUIP",
-        "rUIP_pi35",
-        "rMAP",
-        "rMAP_matched",
-        "t_rMAP_matched",
-        "MEM_matched",
-        "NIP",
-    )
+    methods = ("rUIP", "rUIP_pi35", "rMAP", "UIP", "NIP")
     fields = ("type1", "power")
     fig, axes = plt.subplots(
         2,
@@ -782,7 +792,34 @@ def make_rct(data, directory):
     axes[1, 2].set_xlim(-0.32, 2.32)
     axes[1, 2].set_xlabel("Conflict regime")
 
-    legend_outside(fig, axes, 4)
+    error_ceiling = axes[0, 0].get_ylim()[1]
+    off_scale = []
+    for method in ("MEM", "HS_PB", "PP", "rUIP_local"):
+        rates = (
+            coverage(rct_rates(row, "type1").get(method))
+            for _, design in designs
+            for row in design.get("drift_grid", design.get("rows", []))
+        )
+        if any(rate > error_ceiling for rate in rates):
+            off_scale.append(STYLE[method][3])
+    if off_scale:
+        names = (
+            f"{', '.join(off_scale[:-1])}, and {off_scale[-1]}"
+            if len(off_scale) > 2
+            else " and ".join(off_scale)
+        )
+        verb = "peaks" if len(off_scale) == 1 else "peak"
+        ax = axes[0, 1]
+        ax.text(
+            0.50,
+            0.96,
+            f"{names}\n{verb} off-scale (see Table 2)",
+            transform=ax.transAxes,
+            ha="center",
+            va="top",
+            color="#41464C",
+        )
+    legend_outside(fig, axes, 5)
     save(fig, directory, "rct_operating_chars")
     return True
 
@@ -806,29 +843,17 @@ def make_fair_runtime(data, directory):
         return False
 
     fig = plt.figure(figsize=(7.8, 3.85), layout="constrained")
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.85, 0.06, 1.15], wspace=0.14)
+    gs = fig.add_gridspec(1, 3, width_ratios=[2.05, 0.06, 1.45], wspace=0.14)
     heatmap = fig.add_subplot(gs[0, 0])
     cax = fig.add_subplot(gs[0, 1])
     ax = fig.add_subplot(gs[0, 2])
 
-    methods = (
-        "rUIP",
-        "rMAP_matched",
-        "t_rMAP_matched",
-        "rMAP",
-        "t_rMAP",
-        "CP_cal",
-        "MEM_matched",
-        "MEM",
-        "HS_PB",
-        "rUIP_local",
-    )
     scenario_labels = {
         "Agreement": "Agree",
-        "Shared shift (+0.30)": "Shift\n+0.30",
-        "Shared shift (+0.60)": "Shift\n+0.60",
-        "Shared shift (+0.90)": "Shift\n+0.90",
-        "Local conflict": "Local\n+0.75",
+        "Shared shift (+0.30)": "Shift\n+.30",
+        "Shared shift (+0.60)": "Shift\n+.60",
+        "Shared shift (+0.90)": "Shift\n+.90",
+        "Local conflict": "Local\n+.75",
         "Joint same-sign": "Joint\nsame",
         "Shifted majority": "Shift\nmaj.",
     }
@@ -840,6 +865,11 @@ def make_fair_runtime(data, directory):
         for prefix in scenario_labels
     ]
     metrics = [{canon(k): v for k, v in row["metrics"].items()} for row in scenarios]
+    methods = [
+        method
+        for method in (*DEFAULT_METHODS[:-1], "rUIP_local")
+        if all(method in scenario for scenario in metrics)
+    ]
     values = np.array(
         [
             [metric(scenario[method], "mse_ratio") for scenario in metrics]
@@ -887,14 +917,12 @@ def make_fair_runtime(data, directory):
     )
     heatmap.set_title(f"A  $J={payload['J']}$", fontweight="bold")
     heatmap.set_xticks(
-        range(cells.shape[1]), (*scenario_labels.values(), "Mean"), fontsize=6.8
+        range(cells.shape[1]), (*scenario_labels.values(), "Mean"), fontsize=8
     )
     heatmap.tick_params(axis="both", length=0, pad=4)
     for spine in heatmap.spines.values():
         spine.set_visible(False)
-    heatmap.set_yticks(
-        range(len(methods)), [STYLE[m][3] for m in methods], fontsize=7.2
-    )
+    heatmap.set_yticks(range(len(methods)), [STYLE[m][3] for m in methods])
     # Method swatches carry the shared styles. Cell fill encodes MSE only.
     for y, method in enumerate(methods):
         heatmap.plot(
@@ -953,17 +981,19 @@ def make_fair_runtime(data, directory):
         borderpad=0.3,
         borderaxespad=0.4,
     )
-    if any(
-        number(row.get("K")) >= 25 and row.get("MEM_2powK_ms") is None
+    timed_k = [
+        number(row.get("K"))
         for row in runtime
-    ):
+        if np.isfinite(number(row.get("MEM_2powK_ms")))
+    ]
+    if timed_k:
         ax.text(
-            0.03,
-            0.72,
-            "MEM enumeration\n" r"intractable for $K \geq 25$",
+            0.66,
+            0.70,
+            f"Enumeration timed\nthrough K = {max(timed_k):g}",
             transform=ax.transAxes,
-            ha="left",
-            va="top",
+            ha="center",
+            va="center",
             fontsize=7,
             color="#41464C",
         )
@@ -980,7 +1010,6 @@ def make_weights(data, directory):
     floor_styles = {
         "rUIP": method_style("rUIP"),
         "rUIP_floor0": method_style("rUIP_floor0"),
-        "rMAP": method_style("rMAP_design_floor"),
     }
     source_styles = {
         "W1": dict(
@@ -1044,7 +1073,7 @@ def make_weights(data, directory):
         row[0].set_ylim(bottom=0)
     axes[0, 0].set_ylabel(r"Historical borrowing fraction $\bar{\alpha}$")
     axes[1, 0].set_ylabel("rUIP source weight")
-    legend_outside(fig, axes[0], 3, loc="outside upper center")
+    legend_outside(fig, axes[0], 2, loc="outside upper center")
     legend_outside(fig, axes[1], 3)
     save(fig, directory, "main4_borrowing_weights")
     return True
@@ -1118,7 +1147,7 @@ def make_clinical(data, directory):
     for col, (name, app) in enumerate(apps.items()):
         rows = app["shared_shift"]
         available = {m for x in rows for m in x["methods"]}
-        methods = [m for m in ("rUIP", "rMAP_matched", "rMAP", "NIP") if m in available]
+        methods = [m for m in ("rUIP", "rMAP", "NIP") if m in available]
         for r, field in enumerate(("mse_ratio", "coverage")):
             ax = axes[r, col]
             ax.axhline(1 if r == 0 else 0.95, **REFERENCE)
@@ -1160,9 +1189,7 @@ def make_focal(data, directory):
             rows = app[section]
             available = {method for row in rows for method in row["methods"]}
             methods = [
-                method
-                for method in ("rUIP", "rMAP_matched", "rMAP", "NIP")
-                if method in available
+                method for method in ("rUIP", "rMAP", "NIP") if method in available
             ]
             ax.axhline(1, **REFERENCE)
             plot_lines(ax, rows, methods, "d", "mse_ratio")
@@ -1261,32 +1288,6 @@ def label_pareto_points(ax, points, labels, markers):
             )
 
 
-_CLINICAL_SHORT_LABELS = {
-    "NIP": "NIP",
-    "rUIP": "rUIP",
-    "rUIP_pi35": "rUIP (0.35)",
-    "rMAP": "rMAP",
-    "rMAP_matched": "rMAP-M",
-    "CP_cal": "CP-cal",
-    "MEM": "MEM",
-    "MEM_matched": "MEM-M",
-    "HS_PB": "HS-PB",
-    "UIP": "UIP",
-    "PP": "PP",
-}
-_OBSERVED_METHODS = (
-    "NIP",
-    "rUIP",
-    "rUIP_pi35",
-    "rMAP",
-    "rMAP_matched",
-    "CP_cal",
-    "MEM_matched",
-    "HS_PB",
-    "PP",
-)
-
-
 def make_clinical_observed_diagnostics(data, directory):
     observed = data["block5_observed_clinical"]
     dep = observed["depression_observed"]
@@ -1335,7 +1336,6 @@ def make_clinical_observed_diagnostics(data, directory):
             {},
         ),
     )
-    labels = {**_CLINICAL_SHORT_LABELS, "rMAP": "rMAP (0.8)"}
     # Two columns leave room for study names, intervals and a numeric column.
     fig, axes = plt.subplots(
         3,
@@ -1347,10 +1347,11 @@ def make_clinical_observed_diagnostics(data, directory):
     for column, (record, names, history, title, xlabel, aliases) in enumerate(panels):
         forest, conflict = axes[column]
         methods = record["methods"]
+        roster = [m for m in CLINICAL_METHODS if aliases.get(m, m) in methods]
         if column == 0:
             estimates = [
                 (v["mean"], v["lower"], v["upper"])
-                for v in (methods[m] for m in _OBSERVED_METHODS)
+                for v in (methods[m] for m in roster)
             ]
         else:
             center, interval = (
@@ -1360,7 +1361,7 @@ def make_clinical_observed_diagnostics(data, directory):
             )
             estimates = [
                 (v[center], *v[interval])
-                for v in (methods[aliases.get(m, m)] for m in _OBSERVED_METHODS)
+                for v in (methods[aliases.get(m, m)] for m in roster)
             ]
         if column == 1:
             counts = (7, 174)
@@ -1386,9 +1387,7 @@ def make_clinical_observed_diagnostics(data, directory):
                 elinewidth=0.9,
                 capsize=1.6,
             )
-        for y, (center, lo, hi), method in zip(
-            y_post, estimates, _OBSERVED_METHODS, strict=True
-        ):
+        for y, (center, lo, hi), method in zip(y_post, estimates, roster, strict=True):
             style = method_style(method, point=True)
             style.update(markersize=4.5, markeredgecolor=style["color"])
             forest.errorbar(
@@ -1404,10 +1403,7 @@ def make_clinical_observed_diagnostics(data, directory):
             [*range(len(names)), *y_post],
             [
                 *names,
-                *(
-                    "NIP (Jeffreys)" if column == 1 and m == "NIP" else labels[m]
-                    for m in _OBSERVED_METHODS
-                ),
+                *(STYLE[m][3] for m in roster),
             ],
         )
         forest.tick_params(axis="y", length=0, pad=4)
@@ -1478,12 +1474,12 @@ def make_clinical_observed_diagnostics(data, directory):
                 color="white" if inside else neutral,
             )
         conflict.set(
-            title=f"{'DEF'[column]}  rUIP conflict diagnostics",
-            xlabel="Posterior conflict probability",
+            title=f"{'DEF'[column]}  rUIP departure diagnostics",
+            xlabel="Posterior departure probability",
             xlim=(0, 1.05),
             ylim=(y_conflict[-1] + 0.65, -1.15),
         )
-        conflict.set_yticks(y_conflict, [*names, "Global conflict"])
+        conflict.set_yticks(y_conflict, [*names, "Shared departure"])
         conflict.set_xticks(np.linspace(0, 1, 6))
         conflict.tick_params(axis="y", length=0, pad=4)
         conflict.grid(axis="x", color="#E5E5E5", linewidth=0.55)
@@ -1513,7 +1509,7 @@ def _clinical_log_ticks(ax, ticks):
 def make_clinical_plasmode_tradeoff(data, directory):
     plasmode = data["block7_clinical_semisynthetic"]["plasmode_unified"]
     apps = plasmode["applications"]
-    methods = plasmode["methods"]
+    methods = [method for method in CLINICAL_METHODS if method in plasmode["methods"]]
     fig, axes = plt.subplots(2, 3, figsize=(9.6, 8.45), layout="constrained")
     panels = (
         ("CCT-004", "A  Depression (CCT-004)", "mse_ratio", "MADRS MSE"),
@@ -1562,30 +1558,42 @@ def make_clinical_plasmode_tradeoff(data, directory):
             fontsize=6.8,
             arrowprops=dict(arrowstyle="->", color="#606060", lw=0.65),
         ).set_in_layout(False)
-        # Place the longest labels first in dense clusters.
-        label_order = sorted(
-            points, key=lambda method: -len(_CLINICAL_SHORT_LABELS[method])
-        )
+        label_order = sorted(points, key=lambda method: -len(STYLE[method][3]))
         offsets = {}
-        if trial == "U-ACCOMPLISH":
-            offsets = {"HS_PB": (-7, -5), "rUIP": (-7, 0)}
+        inset_bounds = None
+        if trial == "CCT-004":
+            offsets = {"rUIP_pi35": (-18, 15), "rMAP": (9, -25)}
+        elif trial == "U-ACCOMPLISH":
+            offsets = {"HS_PB": (-7, -5)}
+            cluster = ("rUIP_pi35", "rMAP")
+            inset_bounds = (0.43, 0.63, 0.54, 0.30)
         if trial == "BCIRG006":
-            offsets = {"rMAP": (9, -11), "rMAP_matched": (-9, -12), "rUIP": (-9, 8)}
+            cluster = ("rMAP", "rUIP")
+            inset_bounds = (0.55, 0.54, 0.42, 0.38)
+        if inset_bounds is not None:
             # Magnify the nearly coincident estimates at their original coordinates.
-            cluster = ("rMAP_matched", "rMAP", "rUIP", "rUIP_pi35")
-            inset = ax.inset_axes((0.55, 0.54, 0.42, 0.38))
+            inset = ax.inset_axes(inset_bounds)
+            inset_markers = []
+            inset_labels = {}
             for method in cluster:
+                if method not in points:
+                    continue
                 style = method_style(method, point=True)
                 style["markersize"] = 4.2
-                inset.plot(*points[method], **style)
+                inset_markers.append(inset.plot(*points[method], **style)[0])
+                inset_labels[method] = (STYLE[method][3], (0, 9))
             inset.set_title("Detail", pad=3)
             inset.xaxis.set_major_locator(MaxNLocator(nbins=2, prune="both"))
             inset.yaxis.set_major_locator(MaxNLocator(nbins=2, prune="both"))
             inset.tick_params(length=2, pad=1)
-            inset.margins(0.17)
-        labels = {
-            m: (_CLINICAL_SHORT_LABELS[m], offsets.get(m, (6, 0))) for m in label_order
-        }
+            if trial == "U-ACCOMPLISH":
+                inset.tick_params(labelleft=False)
+            inset.margins(x=1.0, y=0.65)
+            label_order = [
+                method for method in label_order if method not in inset_labels
+            ]
+            label_inputs.append((inset, points, inset_labels, inset_markers))
+        labels = {m: (STYLE[m][3], offsets.get(m, (6, 0))) for m in label_order}
         label_inputs.append((ax, points, labels, markers))
 
     profiles = (
@@ -1595,16 +1603,6 @@ def make_clinical_plasmode_tradeoff(data, directory):
             "mse_ratio",
             "D  Depression\nFocal McIntyre shift",
             "MADRS MSE relative to NIP",
-            (
-                "rUIP",
-                "rUIP_pi35",
-                "rMAP",
-                "rMAP_matched",
-                "MEM_matched",
-                "UIP",
-                "PP",
-                "NIP",
-            ),
         ),
         (
             "U-ACCOMPLISH",
@@ -1612,18 +1610,6 @@ def make_clinical_plasmode_tradeoff(data, directory):
             "coverage_pct",
             "E  Ulcerative colitis:\n    exact shared-shift coverage",
             "95% CrI coverage (%)",
-            (
-                "rUIP",
-                "rUIP_pi35",
-                "rMAP",
-                "rMAP_matched",
-                "MEM",
-                "MEM_matched",
-                "HS_PB",
-                "PP",
-                "CP_cal",
-                "NIP",
-            ),
         ),
         (
             "BCIRG006",
@@ -1631,22 +1617,9 @@ def make_clinical_plasmode_tradeoff(data, directory):
             "mse_ratio",
             "F  Breast cancer\nShared-shift log-HR MSE",
             "Log-HR MSE relative to NIP",
-            (
-                "rUIP",
-                "rUIP_pi35",
-                "rMAP",
-                "rMAP_matched",
-                "CP_cal",
-                "MEM",
-                "MEM_matched",
-                "HS_PB",
-                "UIP",
-                "PP",
-                "NIP",
-            ),
         ),
     )
-    for ax, (trial, regime, field, title, ylabel, roster) in zip(
+    for ax, (trial, regime, field, title, ylabel) in zip(
         axes[1], profiles, strict=True
     ):
         rows = apps[trial][regime]
@@ -1654,14 +1627,16 @@ def make_clinical_plasmode_tradeoff(data, directory):
         is_coverage = field == "coverage_pct"
         if is_coverage:
             ax.axhline(95, **REFERENCE, zorder=1)
-        for method in roster:
-            values = [row["methods"][method][field] for row in rows]
+        curves = {
+            method: [row["methods"][method][field] for row in rows]
+            for method in methods
+        }
+        for offset, (method, values) in enumerate(curves.items()):
             style = method_style(method)
-            style["label"] = _CLINICAL_SHORT_LABELS[method]
             if method == "NIP":
                 ax.axhline(values[0], **style)
             else:
-                ax.plot(shifts, values, **style)
+                ax.plot(shifts, values, markevery=(offset % 2, 2), **style)
         ax.set(
             title=title,
             xlabel="Historical shift\n(current-study SE)",
@@ -1669,14 +1644,13 @@ def make_clinical_plasmode_tradeoff(data, directory):
             xlim=(shifts[0] - 0.22, shifts[-1] + 0.22),
             xticks=shifts,
         )
-        if is_coverage:
-            ax.set_ylim(33, 100)
+        if is_coverage and np.array_equal(curves.get("rUIP_pi35"), curves.get("rMAP")):
             ax.text(
-                0.5,
-                0.06,
-                "rUIP (0.35), rMAP and\nrMAP-M coincide",
+                0.97,
+                0.07,
+                "rUIP (0.35) and rMAP\ncoincide",
                 transform=ax.transAxes,
-                ha="center",
+                ha="right",
                 va="bottom",
                 color="#606060",
             )
@@ -1684,16 +1658,11 @@ def make_clinical_plasmode_tradeoff(data, directory):
             _clinical_log_ticks(ax, (0.4, 0.6, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0))
         grid(ax)
 
-    handles = [
-        Line2D(
-            [], [], **{**method_style(method), "label": _CLINICAL_SHORT_LABELS[method]}
-        )
-        for method in methods
-    ]
+    handles = [Line2D([], [], **method_style(method)) for method in methods]
     fig.legend(
         handles=handles,
         loc="outside lower center",
-        ncol=6,
+        ncol=5,
         frameon=False,
         handlelength=2.5,
     )
@@ -1730,14 +1699,13 @@ def rct_conflict_points(design):
 
 
 def make_pareto(data, directory):
-    benchmark_methods = ("NIP", "PP", "CP", "rMAP", "rMAP_matched", "UIP", "rUIP")
     outcome_stats = defaultdict(list)
     outcomes = normalise_outcomes(data)
     for outcome in ("Continuous", "Binary", "Survival"):
         primary = [
             row for row in outcomes.get(outcome, []) if row.get("stratum") != "stress"
         ]
-        for method in benchmark_methods:
+        for method in TRI_OUTCOME_METHODS:
             ratios = defaultdict(list)
             for row in primary:
                 ratio = metric(row["methods"].get(method, {}), "mse_ratio")
@@ -1748,13 +1716,14 @@ def make_pareto(data, directory):
                     (np.mean(ratios["local"]), max(ratios["shared"]))
                 )
     benchmark = {
-        method: tuple(np.mean(stats, axis=0)) for method, stats in outcome_stats.items()
+        method: tuple(np.mean(stats, axis=0))
+        for method, stats in outcome_stats.items()
+        if len(stats) == 3
     }
 
-    fair = data.get("block3_fair_comparators", {})
-    j_key = "J_100" if "J_100" in fair else next(iter(fair), "J_100")
+    fair = data.get("block3_fair_comparators", {}).get("J_100", {})
     local, shared = {}, defaultdict(list)
-    for row in fair.get(j_key, {}).get("scenarios", []):
+    for row in fair.get("scenarios", []):
         scenario = row["scenario"].lower()
         for key, values in row["metrics"].items():
             method = canon(key)
@@ -1765,9 +1734,9 @@ def make_pareto(data, directory):
                 elif "shared" in scenario:
                     shared[method].append(ratio)
     comparators = {
-        method: (ratio, max(shared[method]))
-        for method, ratio in local.items()
-        if shared[method]
+        method: (local[method], max(shared[method]))
+        for method in (*DEFAULT_METHODS, "rUIP_local")
+        if method in local and shared[method]
     }
 
     designs = data.get("block2_rct_operating_chars", {})
@@ -1783,37 +1752,42 @@ def make_pareto(data, directory):
         ),
         {},
     )
-    rct = rct_conflict_points(design)
+    rct_points = rct_conflict_points(design)
+    rct_methods = ("rUIP", "rUIP_pi35", "rUIP_pi80", "rUIP_local", *DEFAULT_METHODS[1:])
+    rct = {method: rct_points[method] for method in rct_methods if method in rct_points}
     if not (benchmark and comparators and rct):
         return False
 
     frontier_style = dict(
         linestyle="--", color="#536373", linewidth=1.0, zorder=2, dash_capstyle="butt"
     )
-    fig, (a, b, c) = plt.subplots(1, 3, figsize=(8.8, 6.15), layout="constrained")
+    fig, (a, b, c) = plt.subplots(1, 3, figsize=(9.0, 5.5), layout="constrained")
     panels = ((a, benchmark), (b, comparators), (c, rct))
     markers = []
     for ax, points in panels:
         markers.append(
             [
                 ax.plot(*points[method], **method_style(method, point=True))[0]
-                for method in ordered(points)
+                for method in points
             ]
         )
-    key_methods = ("rUIP", "rUIP_pi35", "rUIP_pi80", "rMAP", "MEM", "NIP")
+    present = set(rct) | set(comparators) | set(benchmark)
+    if "CP_active" in present:
+        present.add("CP_cal")
     handles = [
-        Line2D([], [], **method_style(method, point=True)) for method in key_methods
+        Line2D([], [], **method_style(method, point=True))
+        for method in rct_methods
+        if method in present
     ]
-    handles[1].set_label("rUIP (0.35)")
-    handles[2].set_label("rUIP (0.80)")
     handles.append(Line2D([], [], label="Pareto frontier", **frontier_style))
     fig.legend(
         handles=handles,
         loc="outside lower center",
-        ncol=4,
+        ncol=6,
         frameon=False,
-        title="rMAP-T targets ESS (A)   •   rMAP-M matches agreement ESS (B, C)",
-        title_fontsize=7,
+        columnspacing=1.1,
+        handletextpad=0.4,
+        handlelength=1.5,
     )
 
     for ax, points in panels:
@@ -1828,19 +1802,18 @@ def make_pareto(data, directory):
         margin = 0.035 * (xlim[1] - xlim[0])
         ax.set_xlim(min(xlim[0], min(xs) - margin), max(xlim[1], max(xs) + margin))
         ax.set_yscale("log")
-        ax.set_yticks(yticks)
+        extra_ticks = [tick for tick in (8, 12, 20, 30, 50) if tick <= max(ys)]
+        ax.set_yticks((*yticks, *extra_ticks))
         ax.set_ylim(min(0.89, min(ys) / 1.1), max(yticks[-1], max(ys)) * 1.15)
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:.1f}"))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
         ax.yaxis.set_minor_formatter(NullFormatter())
         ax.axvline(1, **REFERENCE)
         ax.axhline(1, **REFERENCE)
         ax.set_xlabel("Local-conflict MSE\n(relative to NIP)")
-        ax.set_ylabel("Worst shared-shift risk\n(MSE relative to NIP)")
-    a.set_ylabel("Mean peak shared-shift MSE (rel. to NIP)")
+        ax.set_ylabel("Peak shared-shift MSE\n(relative to NIP)")
+    a.set_ylabel("Mean peak shared-shift MSE\n(relative to NIP)")
     a.set_title("A  Tri-outcome\nLocal vs. shared conflict", fontweight="bold")
-    b.set_title(
-        f"B  Agreement-matched\n(J = {j_key.removeprefix('J_')})", fontweight="bold"
-    )
+    b.set_title("B  Gaussian benchmark\n($J=100$)", fontweight="bold")
 
     config = design.get("config", {})
     title = r"C  Two-arm RCT"
@@ -1860,7 +1833,7 @@ def make_pareto(data, directory):
     c.axvline(2.5, **REFERENCE)
     if "NIP" in rct:
         c.axhline(rct["NIP"][1], **REFERENCE)
-    xlabel = "Peak global type I error (%)"
+    xlabel = "Peak shared-drift type I error (%)"
     bounds = rct_drift_bounds((design,))
     if bounds is not None:
         lo, hi = bounds
@@ -1880,47 +1853,28 @@ def make_pareto(data, directory):
             arrowprops=dict(arrowstyle="->", color=REFERENCE["color"], lw=0.6),
         )
 
-    short_labels = {
-        "rUIP_pi35": "rUIP (0.35)",
-        "rUIP_pi80": "rUIP (0.80)",
-        "rMAP_matched": "rMAP-M",
-        "t_rMAP_matched": "t-rMAP-M",
-        "rMAP_w50": "rMAP (0.5)",
-        "CP_cal": "CP-cal",
-        "MEM_matched": "MEM-M",
-        "rMAP": "rMAP",
-        "NIP": "NIP",
-    }
     benchmark_offsets = {
         "rUIP": (9, 8),
-        "rMAP_matched": (9, -10),
         "rMAP": (8, 7),
         "UIP": (-8, 6),
         "PP": (8, 0),
-        "CP": (0, 14),
+        "CP_active": (0, 14),
         "NIP": (7, 5),
     }
     comparator_offsets = {
         "rMAP": (11, 8),
-        "t_rMAP": (-12, 24),
-        "rMAP_matched": (13, -6),
-        "t_rMAP_matched": (-10, -17),
         "rUIP": (-8, -6),
         "NIP": (7, 5),
         "CP_cal": (-8, 10),
-        "MEM_matched": (-8, 3),
         "HS_PB": (8, 0),
         "rUIP_local": (9, -7),
         "MEM": (8, 4),
     }
     rct_offsets = {
-        "MEM_matched": (9, -14),
         "rUIP_pi35": (0, 17),
         "rUIP": (14, -3),
         "rUIP_pi80": (8, 13),
         "NIP": (0, -11),
-        "rMAP_matched": (-8, -15),
-        "rMAP_w50": (0, -21),
         "rMAP": (0, -11),
         "CP_cal": (9, 0),
         "UIP": (24, 11),
@@ -1937,18 +1891,9 @@ def make_pareto(data, directory):
         markers,
         strict=True,
     ):
-        panel_labels = short_labels.copy()
-        if ax is a:
-            panel_labels["rMAP_matched"] = "rMAP-T"
-        if ax is c:
-            panel_labels["rMAP"] = "rMAP (0.8)"
         labels = {
-            method: (
-                panel_labels.get(method, STYLE[method][3]),
-                offsets.get(method, (8, 6)),
-            )
-            for method in dict.fromkeys((*offsets, *ordered(points)))
-            if method in points
+            method: (STYLE[method][3], offsets.get(method, (8, 6)))
+            for method in sorted(points, key=lambda m: -len(STYLE[m][3]))
         }
         label_pareto_points(ax, points, labels, panel_markers)
     save(fig, directory, "pareto_precision_robustness")
@@ -2192,9 +2137,9 @@ def make_dag(data, directory):
         ncol=6,
         frameon=False,
         fontsize=8,
-        columnspacing=1.15,
-        handletextpad=0.45,
-        handlelength=2.25,
+        columnspacing=0.75,
+        handletextpad=0.42,
+        handlelength=1.60,
         handleheight=1.4,
         borderaxespad=0,
     )
@@ -2260,19 +2205,6 @@ def main():
     args = parser.parse_args()
     data = json.loads(args.input.read_text(encoding="utf-8"))
     validate_input(data)
-    for name, design in data["block2_rct_operating_chars"].items():
-        rows = design.get("drift_grid", design.get("rows", [])) + design.get(
-            "extra_conflicts", []
-        )
-        if any(
-            "t_rMAP_matched" not in rct_rates(row, field)
-            for row in rows
-            for field in ("type1", "power")
-        ):
-            warnings.warn(
-                f"{name}: incomplete fixed-cutoff t_rMAP_matched operating characteristics.",
-                stacklevel=1,
-            )
     makers = (
         make_global,
         make_joint_ranges,

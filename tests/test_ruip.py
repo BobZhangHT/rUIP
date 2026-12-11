@@ -219,6 +219,71 @@ def test_one_source_tail_and_gaussian_limit():
     assert gaussian.evaluate_global_spike(2 * gaussian.x[-1])[0] == 0
 
 
+@pytest.mark.parametrize("separation", [100, 1000])
+def test_separated_clusters_have_small_spike_tail_mass(separation):
+    pi0 = 0.5
+    prior = m.prior_grid(
+        [-separation, separation], [1, 1], 25**-0.5, 1, "python", pi0=pi0
+    )
+    if separation == 100:
+        # The direct convolution is conditional on the global spike.
+        conditional_spike = prior.evaluate_global_spike(312)[0] / pi0
+        assert conditional_spike == pytest.approx(3.0291e-11, rel=0.02, abs=0)
+    mass = quad(
+        lambda x: prior.evaluate_global_spike(x)[0] / pi0,
+        prior.x[-1],
+        np.inf,
+        epsabs=1e-12,
+    )[0]
+    assert 0 < mass < 1e-4
+
+
+@pytest.mark.parametrize("shift", [50, 150])
+def test_tail_evaluation_is_shift_equivariant(shift):
+    h = np.array([-100.0, 100.0])
+    prior = m.prior_grid(h, [0.9, 1.1], 0.2, backend="python")
+    shifted = m.prior_grid(h + shift, [0.9, 1.1], 0.2, backend="python")
+    edges = prior.x[[0, -1]]
+    adjacent = np.nextafter(edges, [-np.inf, np.inf])
+    np.testing.assert_allclose(
+        prior.evaluate(adjacent), prior.evaluate(edges), rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        prior.evaluate_global_spike(adjacent),
+        prior.global_spike_density[[0, -1]],
+        rtol=1e-10,
+        atol=0,
+    )
+    x = np.array([-430, prior.x[0] - 0.001, prior.x[-1] + 0.001, 312])
+    np.testing.assert_allclose(
+        prior.evaluate(x), shifted.evaluate(x + shift), rtol=1e-10, atol=0
+    )
+    np.testing.assert_allclose(
+        prior.evaluate_global_spike(x),
+        shifted.evaluate_global_spike(x + shift),
+        rtol=1e-10,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["normal", "binomial", "cox"])
+def test_light_tailed_likelihoods_check_finite_moments_at_nu_two(outcome):
+    history, current, *_ = data(outcome)
+    fit = m.RUIP(outcome, nu=2.0, backend="python").fit(
+        history, current, n_design=N_DESIGN
+    )
+    assert np.isfinite([fit.mean_, fit.sd_]).all()
+    assert fit.sd_ > 0
+    checks = fit.diagnostics_
+    for moment in ("mean", "sd"):
+        assert (
+            0
+            <= checks[f"{moment}_delta_in_95pct_interval"]
+            <= checks["max_summary_delta_in_95pct_interval"]
+            <= checks["tolerance"]
+        )
+
+
 @pytest.mark.parametrize("events, sign", [(0, -1), (10, 1)])
 def test_boundary_binomial_converges_with_infinite_variance(events, sign):
     fit = m.RUIP(outcome="binomial", nu=2.0).fit(
@@ -241,6 +306,8 @@ def test_boundary_binomial_moments_follow_tail_existence(nu, finite_mean, finite
     fit = m.RUIP("binomial", nu=nu).fit(history, [0, 10])
     assert np.isfinite(fit.mean_) == finite_mean
     assert np.isfinite(fit.sd_) == finite_sd
+    assert ("mean_delta_in_95pct_interval" in fit.diagnostics_) == finite_mean
+    assert ("sd_delta_in_95pct_interval" in fit.diagnostics_) == finite_sd
     assert np.isfinite(fit.ci_).all()
 
 
@@ -617,6 +684,27 @@ def test_reproduction_smoke(evaluation_smoke_json):
     block8 = results["block8_rct_calibrated_and_random_history"]
     assert block8["rct_error_calibrated"]
     assert block8["random_history_gaussian"]
+
+
+def test_main9_paired_risk_excludes_all_stress_settings(evaluation_smoke_json):
+    from reproduce import _refresh_main9_tri_outcome
+
+    results = json.loads(evaluation_smoke_json.read_text(encoding="utf-8"))
+    block = results["block6_tri_outcome_benchmark"]
+    _refresh_main9_tri_outcome(block, backend="python")
+
+    stress_ids = {row["scenario_id"] for row in block["stress"]["rows"]}
+    assert stress_ids == set(block["stress"]["scenarios"])
+    continuous = block["outcomes"]["Continuous"]["scenarios"]
+    primary = [row["methods"] for row in continuous if row["family"] != "Stress"]
+    expected = sum(row["rUIP"]["mse"] for row in primary) / sum(
+        row["CP_active"]["mse"] for row in primary
+    )
+    (paired,) = (
+        row for row in block["equal_scenario"]["R_raw"]
+        if row["outcome"] == "Continuous" and row["reference"] == "CP_active"
+    )
+    assert paired["estimate"] == pytest.approx(expected)
 
 
 def test_reproduction_plan_b_fields(evaluation_smoke_json):

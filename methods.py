@@ -15,7 +15,7 @@ from functools import lru_cache
 from itertools import combinations
 
 import numpy as np
-from scipy.integrate import cumulative_trapezoid, trapezoid
+from scipy.integrate import cumulative_trapezoid, quad, trapezoid
 from scipy.optimize import brentq, minimize_scalar
 from scipy.signal import fftconvolve
 from scipy.special import (
@@ -546,6 +546,7 @@ class PriorGrid:
     coefficients: np.ndarray
     transport_moment: np.ndarray
     history_mean: float
+    h_values: np.ndarray
     tail_power: float
     transport_coefficient: float
     global_spike_density: np.ndarray
@@ -553,6 +554,74 @@ class PriorGrid:
     global_spike_tail_coefficient: float
     log_history_normalizer: float
     one_source_tail: tuple | None = None
+
+    def _tail_geometry(self):
+        h_min, h_max = float(self.h_values.min()), float(self.h_values.max())
+        mean = np.clip(self.history_mean, h_min, h_max)
+        return mean, ((0, -1, h_min), (-1, 1, h_max))
+
+    def _check_branch_masses(self, pi0):
+        masses = np.array(
+            [
+                trapezoid(self.global_spike_density, self.x),
+                trapezoid(self.density[-1], self.x),
+            ]
+        )
+        weights = np.array([pi0, 1 - pi0])
+        power = self.tail_power
+        if np.isfinite(power):
+            mean, sides = self._tail_geometry()
+            for j, side, anchor in sides:
+                edge = self.x[j]
+                radius = side * (edge - anchor)
+                coefficient = self.global_spike_tail_coefficient
+                spike_power = self.global_spike_tail_power
+                if coefficient > 0 and np.isfinite(spike_power):
+                    per_source = spike_power / len(self.h_values)
+                    distances = np.abs(edge - self.h_values)
+                    others = np.delete(distances, np.argmin(distances))
+                    leading = coefficient * np.exp(
+                        -per_source * np.log(distances).sum()
+                    )
+                    endpoint = self.global_spike_density[j]
+
+                    # With u = a_edge**(per_source - 1), the nearest factor
+                    # cancels the Jacobian. The remaining integrand is bounded.
+                    def spike_integrand(u):
+                        a_edge = u ** (1 / (per_source - 1))
+                        ratios = others * a_edge / (radius + (others - radius) * a_edge)
+                        return (a_edge * endpoint + (1 - a_edge) * leading) * (
+                            ratios.prod() ** per_source
+                        )
+
+                    masses[0] += (
+                        radius
+                        / (per_source - 1)
+                        * quad(spike_integrand, 0, 1, epsabs=0, epsrel=1e-5)[0]
+                    )
+                if weights[1] > 0:
+                    distance = side * (edge - mean)
+
+                    def slab_blend(u):
+                        # u is the remaining fraction of the unblended power law.
+                        ratio = u ** (1 / (power - 1))
+                        return 1 - radius * ratio / (
+                            distance + (radius - distance) * ratio
+                        )
+
+                    masses[1] += radius * self.density[-1, j] / power
+                    masses[1] += (
+                        self.coefficients[-1]
+                        * distance ** (1 - power)
+                        / (power - 1)
+                        * quad(slab_blend, 0, 1, epsabs=1e-8)[0]
+                    )
+        active = weights > 0
+        normalized = masses[active] / weights[active]
+        if np.any(~np.isfinite(normalized) | (normalized > 1.01)):
+            raise NumericalError(
+                f"integrated prior branch mass exceeds tolerance: {normalized}"
+            )
 
     def evaluate(self, x):
         """Return total, local numerators, global slab, and signed transport."""
@@ -586,23 +655,37 @@ class PriorGrid:
         evaluated, transport_moment, spike = result[:-2], result[-2], result[-1]
         # Continue the two global branches independently. Subtracting them
         # from a common leading tail would give the spike the wrong power.
-        for j, outside in ((0, x < self.x[0]), (-1, x > self.x[-1])):
+        mean, sides = self._tail_geometry()
+        for j, side, anchor in sides:
+            outside = side * (x - self.x[j]) > 0
             if np.any(outside):
                 if not np.isfinite(self.tail_power):
                     # The Gaussian limit has negligible mass beyond the wide FFT grid.
                     result[:, outside] = 0
                     continue
-                edge = abs(self.x[j])
-                a = edge / np.abs(x[outside])
-                leading = self.coefficients[1:, None] * edge ** (-self.tail_power)
-                correction = (1 - a) * leading + a * self.density[1:, [j]]
-                evaluated[1:, outside] = a**self.tail_power * correction
+                r_edge = side * (self.x[j] - anchor)
+                a_edge = r_edge / (side * (x[outside] - anchor))
+                dist_mean = np.abs(x[outside] - mean)
+                leading = self.coefficients[1:, None] * dist_mean ** (-self.tail_power)
+                evaluated[1:, outside] = (
+                    a_edge ** (self.tail_power + 1) * self.density[1:, [j]]
+                    + (1 - a_edge) * leading
+                )
                 power = self.global_spike_tail_power
-                leading_spike = self.global_spike_tail_coefficient * edge ** (-power)
+                coefficient = self.global_spike_tail_coefficient
                 spike[outside] = 0.0
-                if self.global_spike_tail_coefficient > 0:
-                    spike[outside] = a**power * (
-                        (1 - a) * leading_spike + a * self.global_spike_density[j]
+                if coefficient > 0 and np.isfinite(power):
+                    # In the local-only model tail_power already includes all K factors.
+                    per_source = power / len(self.h_values)
+                    d_edge = np.abs(self.x[j] - self.h_values)
+                    d_x = np.abs(x[outside, None] - self.h_values)
+                    prod_ratio = np.exp(per_source * np.log(d_edge / d_x).sum(axis=1))
+                    leading = coefficient * np.exp(
+                        -per_source * np.log(d_x).sum(axis=1)
+                    )
+                    spike[outside] = (
+                        a_edge * self.global_spike_density[j] * prod_ratio
+                        + (1 - a_edge) * leading
                     )
                 evaluated[0, outside] = spike[outside] + evaluated[-1, outside]
                 if self.coefficients[0] == 0:
@@ -611,10 +694,10 @@ class PriorGrid:
                 # Work with its conditional mean to retain the cancellation of the
                 # same marginal prior density in the signed moment numerator.
                 share = self.transport_coefficient / self.coefficients[0]
-                anchor = self.transport_moment[j] / max(self.density[0, j], 1e-300)
-                offset = anchor - share * (self.history_mean - self.x[j])
+                edge_mean = self.transport_moment[j] / max(self.density[0, j], 1e-300)
+                offset = edge_mean - share * (self.history_mean - self.x[j])
                 transport_moment[outside] = evaluated[0, outside] * (
-                    share * (self.history_mean - x[outside]) + a * offset
+                    share * (self.history_mean - x[outside]) + a_edge * offset
                 )
         np.maximum(evaluated, 0, out=evaluated)
         np.minimum(evaluated[1:], evaluated[0], out=evaluated[1:])
@@ -640,7 +723,7 @@ def prior_grid(
 ):
     """Compute the prior on the unit local-slab scale with sd_ref = 1/sqrt(n_D)."""
     pi0, nu = _global_probability(pi0), _degrees_of_freedom(nu)
-    h, sd = np.asarray(h, dtype=float), np.asarray(sd, dtype=float)
+    h, sd = np.array(h, dtype=float), np.asarray(sd, dtype=float)
     if (
         h.ndim != 1
         or h.size == 0
@@ -665,7 +748,7 @@ def prior_grid(
     radius = (24 + 8 * level) * max(
         1.0, transport_sd, sigma_G, min(float(np.max(sd)), 4)
     )
-    lo, hi = min(0.0, h.min()) - radius, max(0.0, h.max()) + radius
+    lo, hi = h.min() - radius, h.max() + radius
     narrow = 1 / np.sqrt(np.sum(1 / sd**2))
     # A very narrow spike is integrated over bins instead of sampled at their centers.
     step = min(0.06, max(transport_sd / 6, min(narrow, 1.0) / 6, 0.005)) / 2**level
@@ -683,12 +766,13 @@ def prior_grid(
         coefficient = transport_tail * np.array(
             [1, p_local, 1]
         ) + p_local * local_tail * np.array([1, 1, 1 - pi0])
-        return PriorGrid(
+        prior = PriorGrid(
             x,
             density[:-2],
             coefficient,
             density[-2],
             h[0],
+            h,
             4.0,
             transport_tail,
             density[-1],
@@ -697,6 +781,8 @@ def prior_grid(
             0.0,
             args,
         )
+        prior._check_branch_masses(pi0)
+        return prior
     # Extra history nodes prevent half of the local tail from being discarded
     # at the convolution boundary, especially for a single historical study.
     buffer = int(np.ceil(max(12.0 if len(h) == 1 else 4.0, 8 * transport_sd) / step))
@@ -806,12 +892,13 @@ def prior_grid(
     elif not global_layer:
         # The leading local-only tail has all K local indicators in the slab.
         coefficient[:-1] = spike_tail
-    return PriorGrid(
+    prior = PriorGrid(
         x,
         density,
         coefficient,
         transport_moment,
         history_mean,
+        h,
         tail_power,
         transport_tail,
         spike_grid,
@@ -819,6 +906,8 @@ def prior_grid(
         spike_tail,
         log_normalizer,
     )
+    prior._check_branch_masses(pi0)
+    return prior
 
 
 @dataclass(frozen=True)
@@ -2980,6 +3069,7 @@ class BaseBorrowingPrior(_Estimator):
 def _fit_integrated_posterior(
     make_prior, likelihood, center, scale, nu, outcome, backend, tolerance=5e-4
 ):
+    """Refine through level four and raise if the final checks exceed tolerance."""
     hint = (None, None)
     if likelihood.location is not None:
         width = likelihood.width if likelihood.width is not None else scale
@@ -3016,21 +3106,25 @@ def _fit_integrated_posterior(
             qs = [0.025, 0.5, 0.975]
             quantiles = fit.quantile(qs)
             changes = list(np.abs(quantiles - last.quantile(qs)))
-            for cutoff, current, previous in (
-                (1, fit.mean, last.mean),
-                (2, fit.sd, last.sd),
-            ):
-                if nu > cutoff and np.isfinite(current) and np.isfinite(previous):
-                    changes.append(abs(current - previous))
             interval_width = max(quantiles[-1] - quantiles[0], 1e-6)
+            moment_degrees = degrees if any(likelihood.flat_tails) else np.inf
+            moment_deltas = {}
+            for name, order in (("mean", 1), ("sd", 2)):
+                if moment_degrees > order:
+                    current, previous = getattr(fit, name), getattr(last, name)
+                    if not np.isfinite([current, previous]).all():
+                        raise NumericalError(f"posterior {name} should be finite")
+                    delta = abs(current - previous)
+                    changes.append(delta)
+                    moment_deltas[f"{name}_delta_in_95pct_interval"] = float(
+                        delta / interval_width
+                    )
             deviation = max(changes) / interval_width
-            # Keep the reference resolution for finite-variance analyses.
-            # For heavy tails the interval alone sets the summary scale.
-            finite_sd = nu > 2 and np.isfinite(fit.sd) and np.isfinite(last.sd)
-            resolution = max(changes) / fit.sd if finite_sd else deviation
+            resolution = max(changes) / fit.sd if moment_degrees > 2 else deviation
             checks = {
                 "refinement_level": level,
                 "max_summary_delta_in_95pct_interval": float(deviation),
+                **moment_deltas,
                 "max_local_slab_probability_delta": float(
                     np.max(np.abs(fit.slab_probability - last.slab_probability))
                 ),
@@ -3068,7 +3162,10 @@ def _fit_integrated_posterior(
                 )
                 return Posterior(fit, center, scale, outcome, checks)
         last = fit
-    raise NumericalError(f"posterior integration did not converge: {checks}")
+    raise NumericalError(
+        f"posterior integration did not converge by level 4 "
+        f"at tolerance {tolerance}: {checks}"
+    )
 
 
 class RUIP(BaseBorrowingPrior):
