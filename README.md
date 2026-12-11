@@ -1,102 +1,139 @@
 # rUIP
 
-rUIP (robust unit information prior) is a Python package for Bayesian borrowing from multiple historical studies. It estimates a single current-study parameter and accounts for two sources of disagreement: a shift shared by the historical studies relative to the current population, and departures specific to individual studies. The prior uses historical estimates, their information, and a current-study design count specified independently of the outcomes. The current likelihood updates the prior. The package supports Gaussian means, binomial probabilities, and two-arm Cox hazard ratios.
+## Overview
+
+The robust unit information prior (rUIP) estimates a scalar parameter in a current study using summaries from historical studies. It uses spike-and-slab components for shared shifts and study-specific departures. The same fitting interface supports continuous, binary, and survival outcomes.
+
+| File | Contents |
+| --- | --- |
+| `methods.py` | rUIP, benchmark estimators, data containers, and numerical routines |
+| `reproduce.py` | Simulations, clinical analyses, and JSON output |
+| `figures.py` | Paper figures from the evaluation JSON |
+| `core/recursion.c` | Optional C11 extension for numerical kernels |
 
 ## Installation
 
-Clone the repository and install it from the project root. The package requires Python 3.11 or later. The default build uses a C compiler. For a compiler-free installation, run the commands below.
+From the repository root, install with Python 3.11 or later and a C11 compiler. The default build tries to compile the extension.
 
-```powershell
-git clone https://github.com/BobZhangHT/rUIP.git
-cd rUIP
-python -m venv .venv
-$env:RUIP_PURE_PYTHON = "1"
-.\.venv\Scripts\python.exe -m pip install ".[test]"
+```sh
+python -m pip install ".[figures,test]"
+python -c "from methods import resolve_backend; print(resolve_backend('c'))"
 ```
 
-On macOS or Linux, use `RUIP_PURE_PYTHON=1 .venv/bin/python -m pip install ".[test]"` after creating the environment. For a C-enabled build, leave `RUIP_PURE_PYTHON` unset and use a configured compiler. On Windows with MinGW-w64 GCC, set `CC=gcc` in the build environment. Use `backend="c"` to require the native extension, or `backend="python"` to select the Python implementation explicitly.
+On Windows, the build uses MSVC by default. With MinGW-w64, set `$env:CC = "gcc"` in PowerShell before installing. The last command verifies that Python can load the extension.
 
-## Analyze your data
+For a compiler-free installation on macOS or Linux, set `RUIP_PURE_PYTHON=1` when installing.
 
-This synthetic example borrows from three historical cohorts to estimate a current event probability.
+```sh
+RUIP_PURE_PYTHON=1 python -m pip install ".[figures,test]"
+```
+
+Set the same variable in PowerShell before running pip.
+
+```powershell
+$env:RUIP_PURE_PYTHON = "1"
+python -m pip install ".[figures,test]"
+Remove-Item Env:RUIP_PURE_PYTHON
+```
+
+For use in another project, copy `methods.py` and install NumPy, SciPy, and scikit-learn. The module runs on its own. The default backend `auto` uses the extension when available and otherwise uses Python. Select `backend="python"` to force Python or `backend="c"` to require the extension.
+
+## Using rUIP on a New Application
+
+Pass historical summaries and a current likelihood to `fit()`. Use the same estimand across studies and set `n_design` to the planned current enrollment for that estimand.
+
+**Continuous outcome.** Supply sample means, sample sizes, and known outcome variances.
 
 ```python
-from ruip import DesignInformation, RUIP
+from methods import CurrentData, HistoricalData, RUIP
 
-design = DesignInformation(
-    sample_size=20,
-    provenance="Prespecified current cohort size",
+history = HistoricalData(means=[0.0, 0.1], n=[20, 25], variance=1.0)
+current = CurrentData(mean=0.2, n=12, variance=1.0)
+fit = RUIP(outcome="normal").fit(history, current, n_design=10)
+print(fit.summary())
+```
+
+**Binary outcome.** Supply event counts and denominators. The model fits on the log-odds scale. With `transform=True`, quantiles are on the probability scale.
+
+```python
+from methods import CurrentData, HistoricalData, RUIP
+
+history = HistoricalData(events=[12, 15, 10], n=[50, 60, 40])
+current = CurrentData(events=6, n=20)
+fit = RUIP(outcome="binomial").fit(history, current, n_design=24)
+print(fit.quantile([0.025, 0.5, 0.975], transform=True))
+```
+
+**Survival outcome.** Supply historical log hazard ratios, observed information, and two-arm enrollment. Use current event times and treatment indicators for a Cox partial likelihood with Breslow ties.
+
+```python
+from methods import CurrentData, HistoricalData, RUIP
+
+history = HistoricalData(h=[-0.4, -0.3], J=[20.0, 25.0], n=[60, 70])
+current = CurrentData(
+    time=[1, 1, 2, 3, 4, 5, 6, 7],
+    event=[1, 1, 1, 1, 0, 1, 0, 0],
+    treatment=[0, 1, 1, 0, 0, 1, 1, 0],
 )
-model = RUIP("binomial", backend="python").fit_history(
-    events=[12, 15, 10],
-    n=[50, 60, 40],
-    design=design,
-)
-posterior = model.update(events=6, n=20)
-
-print(posterior.summary())
-print(posterior.quantile([0.025, 0.50, 0.975], transform=True))
-print(posterior.borrowing_summary())
-draws = posterior.sample(1000, random_state=42, transform=True)
+fit = RUIP(outcome="cox").fit(history, current, n_design=10)
+print(fit.quantile([0.025, 0.5, 0.975], transform=True))
 ```
 
-`summary()` returns the posterior mean, standard deviation, median, and 95% equal-tail credible interval on the analysis scale. Here the analysis scale is log odds. `transform=True` returns probability-scale quantiles and draws for binomial data and hazard-ratio-scale quantiles and draws for Cox data.
+Use `cox_history_summary(time, event, treatment)` to obtain historical `(h, J, n)` from individual records. With published current summaries, use `CurrentData(y=log_hr, J=information)` for a Gaussian working likelihood.
 
-| Outcome | Historical input to `fit_history` | Concurrent input to `update` |
-| --- | --- | --- |
-| Continuous (`normal`) | Study means `means`, sample sizes `n`, and known outcome `variance` (scalar or one per study) | Sample `mean`, `n`, and known outcome `variance` |
-| Binary (`binomial`) | Event counts `events` and denominators `n` | Event count `events` and denominator `n` |
-| Survival (`cox`) | Log hazard ratios `h`, positive observed information `J`, and enrolled counts `n` | Individual `time`, `event`, and `treatment` values for a two-arm Cox partial likelihood with Breslow ties |
+Each benchmark takes the same inputs. For example, compare the survival fit above with rMAP using the following code.
 
-Match the estimand across studies. Use an outcome-independent sample size for `DesignInformation` and record where it came from. For a control-arm estimand, use the appropriate control-arm design count. For a two-arm log hazard ratio, use the count for both arms. Pass `design` explicitly whenever the design count differs from the likelihood denominator or the analysis has an adaptive design. `RUIP.cox_history_summary(time, event, treatment)` computes a historical log hazard ratio and information from individual records.
+```python
+from methods import RMAPPrior
 
-Run `python scripts/smoke.py --backend python --replicates 1` with the environment's interpreter to exercise one synthetic example per outcome. For a C-enabled install, use `--backend c` and run `python -m pytest -q tests clinical` after installing the `test` extra. For a compiler-free install, exclude the three tests that require the C extension.
-
-```text
-python -m pytest -q tests clinical -k 'not installed_c_and_python_posterior_parity and not ([0.0-c] or [-1000.0-c])'
+benchmark = RMAPPrior(outcome="cox").fit(history, current, n_design=10)
+print(benchmark.summary(transform=True))
 ```
 
-## Reproduce the simulation study
+Other benchmarks in `methods.py` are `NonInformativePrior`, `StudentTRMAPPrior`, `CommensuratePrior`, `NormalizedPowerPrior`, `MEMPrior`, `HorseshoePBPrior`, and `UIPPrior`. Use `prior_ess_` for the ELIR prior effective sample size and `summary()` for posterior estimates and intervals.
 
-The S1 study used 297 scenario cells with 1,000 paired replications per cell. Exact reproduction requires the separate frozen S1 support archive. It supplies the original Windows wheel, frozen simulation design and generators, and analysis code. The public repository contains the software and launcher. Access to the support archive is pending investigator authorization. See [Contact](#contact).
+## Reproducing the Paper
 
-With the authorized support archive, use an approved 64-bit Windows host with CPython 3.12.10 and MinGW-w64 GCC 16.1.0 on PATH. Run these commands in PowerShell from the project root. Set `$support` to the path of the supplied archive. The extraction directory must be new.
+Run all eight blocks from the repository root, then generate the PDF and PNG figures.
 
-```powershell
-py -3.12 -m venv .s1env
-$s1python = ".\.s1env\Scripts\python.exe"
-$support = "../rUIP-0.3.0-S1-locked-support-PRIVATE.zip"
-& $s1python scripts/s1.py unpack $support s1-runtime
-& $s1python -m pip install -r requirements-study.txt s1-runtime/ruip-0.3.0-cp312-cp312-win_amd64.whl
-& $s1python scripts/s1.py inspect s1-runtime
-& $s1python scripts/s1.py check s1-runtime
-& $s1python scripts/s1.py smoke s1-runtime
+```sh
+python reproduce.py --all
+python figures.py --input results/sim_evaluation/evaluation_results.json --fig-dir manuscript/figures
+python -m pytest -q tests/test_ruip.py
 ```
 
-`inspect` checks the frozen files, design, and installed runtime fingerprints. `check` also verifies the runtime through native execution. `smoke` fits one dataset per endpoint from a separate readiness stream. The host must permit the original extension and the compiled comparison kernels. `smoke-reference` exercises the Python study path after inspecting the locked environment.
+To run the simulations and clinical analyses separately, use the same output path for both commands. Each run keeps the other blocks in that JSON.
 
-For a full reproduction after the checks pass, use a new checkpoint directory or resume a directory with the same run identity. Start the next command only if its predecessor succeeds.
-
-```powershell
-& $s1python scripts/s1.py run s1-runtime ../s1-checkpoints
-& $s1python scripts/s1.py summarize s1-runtime ../s1-checkpoints ../s1-summaries
+```sh
+python reproduce.py --simulations
+python reproduce.py --clinical
 ```
 
-## Reproduce the clinical applications
+`--simulations` runs Blocks 1–4, 6, and 8. `--clinical` runs the observed clinical fits, clinical sensitivities, and unified plasmode evaluations. All reproduction commands accept `--backend auto|c|python` and an optional `--output PATH`.
 
-The clinical scripts fit all six study methods to published aggregate data. The applications analyze week-24 Neuropsychiatric Inventory change in memantine trials, week-16 ASAS20 response in secukinumab trials, and all-cause mortality hazard ratios from nintedanib trials. The mortality case uses published adjusted log hazard ratios in a Gaussian working likelihood because the published reports provide aggregate estimates.
-
-The [clinical input guide](clinical/README.md) identifies the source tables, JSON fields, and commands for the primary and sensitivity analyses. Assemble the JSON inputs from those sources or use the study inputs if the investigator supplies them. Use the same environment in which you installed rUIP. For example, after assembling the memantine input, run this command with that environment's interpreter.
-
-```powershell
-New-Item -ItemType Directory -Force ../clinical-output | Out-Null
-python clinical/run_continuous_npi.py --input ../clinical-inputs/continuous_input.json --output ../clinical-output/continuous.json --backend python
+```sh
+python reproduce.py --smoke
+python figures.py --input results/sim_evaluation/evaluation_smoke.json --fig-dir results/sim_evaluation/smoke_figures
 ```
 
-Each output records the input hash and the numerical backend. On an approved host with the native extension, select `--backend c` to use the study backend.
+The smoke run uses fewer Monte Carlo replicates and writes a separate JSON.
 
-## Contact
+| Paper output | Evaluation block and figure file stem |
+| --- | --- |
+| Figure 1, prior hierarchy | `ruip_plate_dag` |
+| Table 1 and Figure 3, primary simulations | Block 6, `main4_s1_17_global` |
+| Table 2 and Figure 5, RCT operating characteristics | Block 2, `rct_operating_chars` (also `rct_operating_characteristics`) |
+| Table 3, stress settings | Block 6 |
+| Figures 2 and 4, trade-offs, comparators, and runtime | Blocks 2–4 and 6, `pareto_precision_robustness` and `fair_comparators_and_runtime` |
+| Section 4 and Figures 6–7, observed applications and plasmodes | Blocks 1, 5, and 7, `clinical_observed_diagnostics` and `clinical_plasmode_tradeoff` |
+| Supplementary Tables S1–S3 and borrowing-weight curves | Blocks 4, 6, and 8, `main4_borrowing_weights` |
 
-Contact [Hengtao Zhang (@BobZhangHT)](https://github.com/BobZhangHT) about the software or reproduction materials. Report software problems through [GitHub Issues](https://github.com/BobZhangHT/rUIP/issues).
+The JSON also includes an `mcse_summary` for Tables 1–3 and the grid-refinement check for the UC count enumeration in Table S3.
+
+## Contact & License
+
+- **Corresponding author:** Huaqing Jin ([huaqingjin@mail.tsinghua.edu.cn](mailto:huaqingjin@mail.tsinghua.edu.cn))
+- **Repository maintainer:** Hengtao Zhang ([@BobZhangHT](https://github.com/BobZhangHT))
+- **Bug reports & questions:** [GitHub Issues](https://github.com/BobZhangHT/rUIP/issues)
 
 Released under the [MIT License](LICENSE).
